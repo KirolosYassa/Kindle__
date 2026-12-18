@@ -114,7 +114,7 @@ class MainActivity : AppCompatActivity() {
         webView.settings.domStorageEnabled = true
         webView.webViewClient = WebViewClient()
         webView.loadUrl("https://medium.com/m/signin")
-        statusText.text = "Sign in to Medium below. Your session will be saved for member-only articles."
+        statusText.text = "Use 'Sign in with Email' below (Google blocks OAuth inside embedded WebViews). Your session will be saved."
     }
 
     private fun extractUrl(text: String): String? {
