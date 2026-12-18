@@ -1,0 +1,146 @@
+package com.medium2kindle.app
+
+import android.annotation.SuppressLint
+import android.os.Handler
+import android.os.Looper
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import kotlinx.coroutines.suspendCancellableCoroutine
+import org.json.JSONObject
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+data class ExtractedArticle(
+    val title: String,
+    val author: String,
+    val htmlBody: String,
+    val sourceUrl: String
+)
+
+object MediumExtractor {
+
+    @SuppressLint("SetJavaScriptEnabled")
+    suspend fun extract(webView: WebView, url: String): ExtractedArticle =
+        suspendCancellableCoroutine { cont ->
+            val mainHandler = Handler(Looper.getMainLooper())
+            mainHandler.post {
+                CookieManager.getInstance().setAcceptCookie(true)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
+                webView.settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    userAgentString =
+                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                }
+
+                var settled = false
+                webView.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): Boolean = false
+
+                    override fun onPageFinished(view: WebView?, finishedUrl: String?) {
+                        if (settled) return
+                        // Give Medium's client-side hydration a moment to render the full article
+                        mainHandler.postDelayed({
+                            if (settled || !cont.isActive) return@postDelayed
+                            settled = true
+                            webView.evaluateJavascript(EXTRACTION_JS) { rawJson ->
+                                if (!cont.isActive) return@evaluateJavascript
+                                try {
+                                    val parsed = parseJsResult(rawJson, url)
+                                    cont.resume(parsed)
+                                } catch (e: Exception) {
+                                    cont.resumeWithException(e)
+                                }
+                            }
+                        }, 1800L)
+                    }
+                }
+
+                webView.loadUrl(url)
+            }
+        }
+
+    private fun parseJsResult(rawJson: String?, sourceUrl: String): ExtractedArticle {
+        if (rawJson.isNullOrBlank() || rawJson == "null") {
+            throw IllegalStateException("Could not extract article from page.")
+        }
+        // evaluateJavascript wraps string results in quotes and escapes them
+        val unescaped = if (rawJson.startsWith("\"") && rawJson.endsWith("\"")) {
+            JSONObject("{\"v\":$rawJson}").getString("v")
+        } else {
+            rawJson
+        }
+        val obj = JSONObject(unescaped)
+        val title = obj.optString("title").ifBlank { "Medium Article" }
+        val author = obj.optString("author").ifBlank { "Medium Author" }
+        val html = obj.optString("html")
+        if (html.isBlank()) {
+            throw IllegalStateException("Article body was empty. Try signing in to Medium in the app.")
+        }
+        return ExtractedArticle(
+            title = title,
+            author = author,
+            htmlBody = html,
+            sourceUrl = sourceUrl
+        )
+    }
+
+    private val EXTRACTION_JS = """
+        (function() {
+            function getMeta(sel) {
+                var el = document.querySelector(sel);
+                return el ? (el.getAttribute('content') || el.textContent || '').trim() : '';
+            }
+
+            var ldAuthor = '';
+            var ldTitle = '';
+            document.querySelectorAll('script[type="application/ld+json"]').forEach(function(s) {
+                try {
+                    var data = JSON.parse(s.textContent);
+                    if (data && data.headline && !ldTitle) ldTitle = data.headline;
+                    if (data && data.author) {
+                        if (typeof data.author === 'string') ldAuthor = data.author;
+                        else if (data.author.name) ldAuthor = data.author.name;
+                        else if (Array.isArray(data.author) && data.author[0] && data.author[0].name) ldAuthor = data.author[0].name;
+                    }
+                } catch (e) {}
+            });
+
+            var h1 = document.querySelector('article h1') || document.querySelector('h1');
+            var title = (h1 ? h1.textContent.trim() : '') || ldTitle || getMeta('meta[property="og:title"]') || document.title || 'Medium Article';
+            var author = ldAuthor || getMeta('meta[name="author"]') || (document.querySelector('a[rel="author"]') ? document.querySelector('a[rel="author"]').textContent.trim() : '') || 'Medium Author';
+
+            var root = document.querySelector('article') || document.querySelector('main') || document.body;
+            var clone = root.cloneNode(true);
+
+            // Remove clutter: scripts, navs, buttons, SVGs, share/clap bars
+            clone.querySelectorAll('script, style, nav, button, svg, iframe, form, [role="toolbar"], [data-testid="audioPlayButton"], [data-testid="headerSocialShareButton"]').forEach(function(el) {
+                el.remove();
+            });
+
+            // Clean image attributes so EPUB readers render them cleanly
+            clone.querySelectorAll('img').forEach(function(img) {
+                var src = img.getAttribute('src') || '';
+                if (!src) {
+                    img.remove();
+                    return;
+                }
+                img.removeAttribute('srcset');
+                img.removeAttribute('sizes');
+                img.removeAttribute('loading');
+            });
+
+            return JSON.stringify({
+                title: title,
+                author: author,
+                html: clone.innerHTML
+            });
+        })();
+    """.trimIndent()
+}

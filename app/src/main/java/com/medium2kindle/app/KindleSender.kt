@@ -1,0 +1,97 @@
+package com.medium2kindle.app
+
+import android.content.Context
+import android.content.Intent
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.Properties
+import javax.activation.DataHandler
+import javax.activation.FileDataSource
+import javax.mail.Authenticator
+import javax.mail.Message
+import javax.mail.PasswordAuthentication
+import javax.mail.Session
+import javax.mail.Transport
+import javax.mail.internet.InternetAddress
+import javax.mail.internet.MimeBodyPart
+import javax.mail.internet.MimeMessage
+import javax.mail.internet.MimeMultipart
+
+data class SmtpConfig(
+    val kindleEmail: String,
+    val senderEmail: String,
+    val appPassword: String,
+    val smtpHost: String = "smtp.gmail.com",
+    val smtpPort: String = "587"
+) {
+    fun isConfigured(): Boolean =
+        kindleEmail.isNotBlank() && senderEmail.isNotBlank() && appPassword.isNotBlank()
+}
+
+object KindleSender {
+
+    fun shareToKindleApp(context: Context, epubFile: File, article: ExtractedArticle) {
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            epubFile
+        )
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/epub+zip"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, article.title)
+            putExtra(Intent.EXTRA_TITLE, article.title)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            setPackage("com.amazon.kindle")
+        }
+
+        val pm = context.packageManager
+        if (intent.resolveActivity(pm) != null) {
+            context.startActivity(intent)
+        } else {
+            // Fallback to system chooser if Kindle app package isn't matched
+            intent.setPackage(null)
+            context.startActivity(Intent.createChooser(intent, "Send EPUB to Kindle"))
+        }
+    }
+
+    suspend fun sendViaSmtp(
+        epubFile: File,
+        article: ExtractedArticle,
+        config: SmtpConfig
+    ) = withContext(Dispatchers.IO) {
+        val props = Properties().apply {
+            put("mail.smtp.auth", "true")
+            put("mail.smtp.starttls.enable", "true")
+            put("mail.smtp.host", config.smtpHost)
+            put("mail.smtp.port", config.smtpPort)
+        }
+
+        val session = Session.getInstance(props, object : Authenticator() {
+            override fun getPasswordAuthentication(): PasswordAuthentication =
+                PasswordAuthentication(config.senderEmail, config.appPassword)
+        })
+
+        val message = MimeMessage(session).apply {
+            setFrom(InternetAddress(config.senderEmail))
+            setRecipients(Message.RecipientType.TO, InternetAddress.parse(config.kindleEmail))
+            subject = "${article.title} - ${article.author}"
+
+            val textPart = MimeBodyPart().apply {
+                setText("Medium article converted to EPUB: ${article.title} by ${article.author}")
+            }
+            val filePart = MimeBodyPart().apply {
+                dataHandler = DataHandler(FileDataSource(epubFile))
+                fileName = epubFile.name
+            }
+            setContent(MimeMultipart().apply {
+                addBodyPart(textPart)
+                addBodyPart(filePart)
+            })
+        }
+
+        Transport.send(message)
+    }
+}
