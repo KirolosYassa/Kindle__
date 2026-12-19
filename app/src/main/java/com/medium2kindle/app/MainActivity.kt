@@ -1,12 +1,9 @@
 package com.medium2kindle.app
 
-import android.annotation.SuppressLint
 import android.content.Intent
 import android.os.Bundle
 import android.view.View
-import android.webkit.CookieManager
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
@@ -23,13 +20,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var drawerLayout: DrawerLayout
     private lateinit var toolbar: MaterialToolbar
     private lateinit var modeBadge: TextView
+    private lateinit var sidebarAccountSummary: TextView
     private lateinit var statusText: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var urlInput: TextInputEditText
-    private lateinit var kindleEmailInput: TextInputEditText
-    private lateinit var senderEmailInput: TextInputEditText
-    private lateinit var appPasswordInput: TextInputEditText
-    private lateinit var webViewContainer: View
     private lateinit var webView: WebView
 
     private val prefs by lazy { getSharedPreferences("m2k_prefs", MODE_PRIVATE) }
@@ -41,21 +35,20 @@ class MainActivity : AppCompatActivity() {
         drawerLayout = findViewById(R.id.drawerLayout)
         toolbar = findViewById(R.id.toolbar)
         modeBadge = findViewById(R.id.modeBadge)
+        sidebarAccountSummary = findViewById(R.id.sidebarAccountSummary)
         statusText = findViewById(R.id.statusText)
         progressBar = findViewById(R.id.progressBar)
         urlInput = findViewById(R.id.urlInput)
-        kindleEmailInput = findViewById(R.id.kindleEmailInput)
-        senderEmailInput = findViewById(R.id.senderEmailInput)
-        appPasswordInput = findViewById(R.id.appPasswordInput)
-        webViewContainer = findViewById(R.id.webViewContainer)
         webView = findViewById(R.id.hiddenWebView)
 
         toolbar.setNavigationOnClickListener {
             drawerLayout.openDrawer(GravityCompat.START)
         }
 
-        loadSettings()
-        updateModeBadge()
+        findViewById<View>(R.id.accountSettingsRow).setOnClickListener {
+            drawerLayout.closeDrawer(GravityCompat.START)
+            startActivity(Intent(this, AccountSettingsActivity::class.java))
+        }
 
         findViewById<MaterialButton>(R.id.convertButton).setOnClickListener {
             val url = extractUrl(urlInput.text?.toString().orEmpty())
@@ -66,38 +59,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        findViewById<MaterialButton>(R.id.loginMediumButton).setOnClickListener {
-            drawerLayout.closeDrawer(GravityCompat.START)
-            openMediumLogin()
-        }
-
-        findViewById<MaterialButton>(R.id.closeWebViewButton).setOnClickListener {
-            webViewContainer.visibility = View.GONE
-            statusText.text = "Medium sign-in closed. Your session is saved for future articles."
-        }
-
-        findViewById<MaterialButton>(R.id.saveSettingsButton).setOnClickListener {
-            saveSettings()
-            updateModeBadge()
-            drawerLayout.closeDrawer(GravityCompat.START)
-            statusText.text = if (currentConfig().isConfigured()) {
-                "Auto-email enabled for ${currentConfig().kindleEmail}."
-            } else {
-                "Saved. Leave email fields blank anytime to hand off directly to the Kindle app."
-            }
-        }
-
-        findViewById<MaterialButton>(R.id.clearSettingsButton).setOnClickListener {
-            kindleEmailInput.setText("")
-            senderEmailInput.setText("")
-            appPasswordInput.setText("")
-            saveSettings()
-            updateModeBadge()
-            drawerLayout.closeDrawer(GravityCompat.START)
-            statusText.text = "Email settings cleared. Using Kindle App Mode."
-        }
-
+        updateModeUi()
         handleIncomingIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateModeUi()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -116,7 +84,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun processArticleUrl(url: String) {
-        webViewContainer.visibility = View.GONE
         progressBar.visibility = View.VISIBLE
         statusText.text = "Fetching full article & metadata from Medium..."
 
@@ -127,7 +94,8 @@ class MainActivity : AppCompatActivity() {
                 val epubFile = EpubBuilder.build(this@MainActivity, article)
 
                 val config = currentConfig()
-                if (config.isConfigured()) {
+                val autoEmail = config.isConfigured() && prefs.getBoolean("autoEmailEnabled", true)
+                if (autoEmail) {
                     statusText.text = "Emailing EPUB to ${config.kindleEmail}..."
                     KindleSender.sendViaSmtp(epubFile, article, config)
                     statusText.text = "Sent \"${article.title}\" by ${article.author} to your Kindle!"
@@ -143,24 +111,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun openMediumLogin() {
-        webViewContainer.visibility = View.VISIBLE
-        CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
-        webView.settings.javaScriptEnabled = true
-        webView.settings.domStorageEnabled = true
-        webView.webViewClient = WebViewClient()
-        webView.loadUrl("https://medium.com/m/signin")
-        statusText.text = "Use 'Sign in with Email' below, then tap Done when finished."
-    }
-
-    private fun updateModeBadge() {
+    private fun updateModeUi() {
         val config = currentConfig()
-        modeBadge.text = if (config.isConfigured()) {
-            "Auto-Email: ${config.kindleEmail}"
+        val autoEmail = config.isConfigured() && prefs.getBoolean("autoEmailEnabled", true)
+        if (autoEmail) {
+            modeBadge.text = "Auto-Email: ${config.kindleEmail}"
+            sidebarAccountSummary.text = "Auto-Email active (${config.kindleEmail})"
         } else {
-            "Kindle App Mode"
+            modeBadge.text = "Kindle App Mode"
+            sidebarAccountSummary.text = if (config.isConfigured()) {
+                "Credentials saved (Auto-Email paused)"
+            } else {
+                "Medium login & Kindle email credentials"
+            }
         }
     }
 
@@ -170,22 +133,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun currentConfig(): SmtpConfig = SmtpConfig(
-        kindleEmail = kindleEmailInput.text?.toString().orEmpty().trim(),
-        senderEmail = senderEmailInput.text?.toString().orEmpty().trim(),
-        appPassword = appPasswordInput.text?.toString().orEmpty().trim()
+        kindleEmail = prefs.getString("kindleEmail", "").orEmpty().trim(),
+        senderEmail = prefs.getString("senderEmail", "").orEmpty().trim(),
+        appPassword = prefs.getString("appPassword", "").orEmpty().trim()
     )
-
-    private fun saveSettings() {
-        prefs.edit()
-            .putString("kindleEmail", kindleEmailInput.text?.toString().orEmpty().trim())
-            .putString("senderEmail", senderEmailInput.text?.toString().orEmpty().trim())
-            .putString("appPassword", appPasswordInput.text?.toString().orEmpty().trim())
-            .apply()
-    }
-
-    private fun loadSettings() {
-        kindleEmailInput.setText(prefs.getString("kindleEmail", ""))
-        senderEmailInput.setText(prefs.getString("senderEmail", ""))
-        appPasswordInput.setText(prefs.getString("appPassword", ""))
-    }
 }

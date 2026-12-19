@@ -41,5 +41,9 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".AccountSettingsActivity"
+            android:exported="false" />
+
     </application>
 </manifest>
