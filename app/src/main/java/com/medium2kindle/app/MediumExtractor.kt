@@ -1,16 +1,22 @@
 package com.medium2kindle.app
 
 import android.annotation.SuppressLint
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONObject
+import java.io.IOException
+import java.text.NumberFormat
+import java.util.Locale
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.ceil
 
 data class ExtractedList(
     val title: String,
@@ -22,10 +28,59 @@ data class ExtractedArticle(
     val author: String,
     val htmlBody: String,
     val sourceUrl: String,
-    val coverUrl: String = ""
-)
+    val coverUrl: String = "",
+    val wordCount: Int = 0,
+    val readingTimeMinutes: Int = 1
+) {
+    fun formattedReadingStats(): String =
+        ArticleTextUtils.formatReadingStats(effectiveWordCount(), effectiveReadingMinutes())
+
+    fun effectiveWordCount(): Int =
+        if (wordCount > 0) wordCount else ArticleTextUtils.countWordsFromHtml(htmlBody)
+
+    fun effectiveReadingMinutes(): Int {
+        val words = effectiveWordCount()
+        return if (readingTimeMinutes > 0 && wordCount > 0) {
+            readingTimeMinutes
+        } else {
+            ArticleTextUtils.estimateReadingMinutes(words)
+        }
+    }
+}
+
+object ArticleTextUtils {
+    private const val WORDS_PER_MINUTE = 225.0
+
+    fun countWordsFromHtml(html: String): Int {
+        if (html.isBlank()) return 0
+        val plain = html
+            .replace(Regex("<[^>]+>"), " ")
+            .replace(Regex("&(?:nbsp|amp|lt|gt|quot|apos|#\\d+|#x[0-9a-fA-F]+);"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (plain.isBlank()) return 0
+        return plain.split(Regex("\\s+")).count { it.isNotBlank() }
+    }
+
+    fun estimateReadingMinutes(wordCount: Int): Int {
+        if (wordCount <= 0) return 1
+        return ceil(wordCount / WORDS_PER_MINUTE).toInt().coerceAtLeast(1)
+    }
+
+    fun formatReadingStats(wordCount: Int, readingMinutes: Int): String {
+        val safeWords = wordCount.coerceAtLeast(0)
+        val safeMins = readingMinutes.coerceAtLeast(1)
+        val formattedWords = NumberFormat.getIntegerInstance(Locale.US).format(safeWords)
+        return "$safeMins min read • $formattedWords words"
+    }
+}
 
 object MediumExtractor {
+
+    private const val USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+    private const val SETTLE_DELAY_MS = 2800L
+    private const val LOAD_TIMEOUT_MS = 25000L
 
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun extract(webView: WebView, url: String): ExtractedArticle =
@@ -38,24 +93,67 @@ object MediumExtractor {
                 webView.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
-                    userAgentString =
-                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                    userAgentString = USER_AGENT
                 }
 
                 var settled = false
+                var extractRunnable: Runnable? = null
+                var timeoutRunnable: Runnable? = null
+
+                fun cleanup() {
+                    extractRunnable?.let { mainHandler.removeCallbacks(it) }
+                    timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                }
+
+                timeoutRunnable = Runnable {
+                    if (settled || !cont.isActive) return@Runnable
+                    settled = true
+                    cleanup()
+                    webView.stopLoading()
+                    cont.resumeWithException(IOException("Timed out loading article."))
+                }
+                mainHandler.postDelayed(timeoutRunnable!!, LOAD_TIMEOUT_MS)
+
+                cont.invokeOnCancellation {
+                    mainHandler.post {
+                        settled = true
+                        cleanup()
+                        webView.stopLoading()
+                    }
+                }
+
                 webView.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
                         request: WebResourceRequest?
                     ): Boolean = false
 
-                    override fun onPageFinished(view: WebView?, finishedUrl: String?) {
-                        if (settled) return
-                        // Scroll through the page so lazy-loaded sections render, then extract
-                        view?.evaluateJavascript("window.scrollTo(0, document.body.scrollHeight);", null)
-                        mainHandler.postDelayed({
-                            if (settled || !cont.isActive) return@postDelayed
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?
+                    ) {
+                        if (settled || !cont.isActive) return
+                        if (request?.isForMainFrame == true) {
                             settled = true
+                            cleanup()
+                            val msg = error?.description?.toString()?.ifBlank { "Network error" } ?: "Network error"
+                            cont.resumeWithException(IOException("Failed to load page: $msg"))
+                        }
+                    }
+
+                    override fun onPageFinished(view: WebView?, finishedUrl: String?) {
+                        if (settled || !cont.isActive) return
+                        // Scroll through the page so lazy-loaded sections and images render
+                        view?.evaluateJavascript(
+                            "window.scrollTo(0, Math.min(document.body.scrollHeight, 12000));",
+                            null
+                        )
+                        extractRunnable?.let { mainHandler.removeCallbacks(it) }
+                        extractRunnable = Runnable {
+                            if (settled || !cont.isActive) return@Runnable
+                            settled = true
+                            cleanup()
                             webView.evaluateJavascript(EXTRACTION_JS) { rawJson ->
                                 if (!cont.isActive) return@evaluateJavascript
                                 try {
@@ -65,7 +163,8 @@ object MediumExtractor {
                                     cont.resumeWithException(e)
                                 }
                             }
-                        }, 2800L)
+                        }
+                        mainHandler.postDelayed(extractRunnable!!, SETTLE_DELAY_MS)
                     }
                 }
 
@@ -84,23 +183,63 @@ object MediumExtractor {
                 webView.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
-                    userAgentString =
-                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                    userAgentString = USER_AGENT
                 }
 
                 var settled = false
+                var extractRunnable: Runnable? = null
+                var timeoutRunnable: Runnable? = null
+
+                fun cleanup() {
+                    extractRunnable?.let { mainHandler.removeCallbacks(it) }
+                    timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                }
+
+                timeoutRunnable = Runnable {
+                    if (settled || !cont.isActive) return@Runnable
+                    settled = true
+                    cleanup()
+                    webView.stopLoading()
+                    cont.resumeWithException(IOException("Timed out loading Medium collection."))
+                }
+                mainHandler.postDelayed(timeoutRunnable!!, LOAD_TIMEOUT_MS)
+
+                cont.invokeOnCancellation {
+                    mainHandler.post {
+                        settled = true
+                        cleanup()
+                        webView.stopLoading()
+                    }
+                }
+
                 webView.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
                         request: WebResourceRequest?
                     ): Boolean = false
 
-                    override fun onPageFinished(view: WebView?, finishedUrl: String?) {
-                        if (settled) return
-                        view?.evaluateJavascript("window.scrollTo(0, document.body.scrollHeight);", null)
-                        mainHandler.postDelayed({
-                            if (settled || !cont.isActive) return@postDelayed
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?
+                    ) {
+                        if (settled || !cont.isActive) return
+                        if (request?.isForMainFrame == true) {
                             settled = true
+                            cleanup()
+                            val msg = error?.description?.toString()?.ifBlank { "Network error" } ?: "Network error"
+                            cont.resumeWithException(IOException("Failed to load collection: $msg"))
+                        }
+                    }
+
+                    override fun onPageFinished(view: WebView?, finishedUrl: String?) {
+                        if (settled || !cont.isActive) return
+                        view?.evaluateJavascript("window.scrollTo(0, document.body.scrollHeight);", null)
+                        extractRunnable?.let { mainHandler.removeCallbacks(it) }
+                        extractRunnable = Runnable {
+                            if (settled || !cont.isActive) return@Runnable
+                            settled = true
+                            cleanup()
                             webView.evaluateJavascript(LIST_EXTRACTION_JS) { rawJson ->
                                 if (!cont.isActive) return@evaluateJavascript
                                 try {
@@ -109,7 +248,8 @@ object MediumExtractor {
                                     cont.resumeWithException(e)
                                 }
                             }
-                        }, 2800L)
+                        }
+                        mainHandler.postDelayed(extractRunnable!!, SETTLE_DELAY_MS)
                     }
                 }
 
@@ -148,101 +288,384 @@ object MediumExtractor {
             rawJson
         }
         val obj = JSONObject(unescaped)
-        val title = obj.optString("title").ifBlank { "Medium Article" }
-        val author = obj.optString("author").ifBlank { "Medium Author" }
+        val host = Uri.parse(sourceUrl).host.orEmpty().removePrefix("www.")
+        val isMedium = host.contains("medium.com", ignoreCase = true)
+
+        val defaultTitle = if (isMedium) "Medium Article" else (host.ifBlank { "Web Article" })
+        val defaultAuthor = if (isMedium) "Medium Author" else (host.ifBlank { "Unknown Author" })
+
+        val title = obj.optString("title").trim().ifBlank { defaultTitle }
+        val author = obj.optString("author").trim().ifBlank { defaultAuthor }
         val html = obj.optString("html")
-        val coverUrl = obj.optString("coverUrl")
+        val coverUrl = obj.optString("coverUrl").trim()
+        val jsWordCount = obj.optInt("wordCount", 0)
+
         if (html.isBlank()) {
-            throw IllegalStateException("Article body was empty. Try signing in to Medium in the app.")
+            val hint = if (isMedium) {
+                "Article body was empty. Try signing in to Medium in Account Settings."
+            } else {
+                "Could not extract readable article content from this page."
+            }
+            throw IllegalStateException(hint)
         }
+
+        val wordCount = if (jsWordCount > 0) jsWordCount else ArticleTextUtils.countWordsFromHtml(html)
+        val readingMinutes = ArticleTextUtils.estimateReadingMinutes(wordCount)
+
         return ExtractedArticle(
             title = title,
             author = author,
             htmlBody = html,
             sourceUrl = sourceUrl,
-            coverUrl = coverUrl
+            coverUrl = coverUrl,
+            wordCount = wordCount,
+            readingTimeMinutes = readingMinutes
         )
     }
 
     private val EXTRACTION_JS = """
         (function() {
-            function getMeta(sel) {
-                var el = document.querySelector(sel);
-                return el ? (el.getAttribute('content') || el.textContent || '').trim() : '';
+            function getMeta(selectors) {
+                for (var i = 0; i < selectors.length; i++) {
+                    var el = document.querySelector(selectors[i]);
+                    if (el) {
+                        var val = (el.getAttribute('content') || el.textContent || '').trim();
+                        if (val) return val;
+                    }
+                }
+                return '';
             }
 
-            var ldAuthor = '';
-            var ldTitle = '';
-            document.querySelectorAll('script[type="application/ld+json"]').forEach(function(s) {
+            function resolveUrl(raw) {
+                if (!raw) return '';
                 try {
-                    var data = JSON.parse(s.textContent);
-                    if (data && data.headline && !ldTitle) ldTitle = data.headline;
-                    if (data && data.author) {
-                        if (typeof data.author === 'string') ldAuthor = data.author;
-                        else if (data.author.name) ldAuthor = data.author.name;
-                        else if (Array.isArray(data.author) && data.author[0] && data.author[0].name) ldAuthor = data.author[0].name;
-                    }
-                } catch (e) {}
-            });
+                    return new URL(raw, location.href).href;
+                } catch (e) {
+                    return raw;
+                }
+            }
 
-            var h1 = document.querySelector('article h1') || document.querySelector('h1');
-            var title = (h1 ? h1.textContent.trim() : '') || ldTitle || getMeta('meta[property="og:title"]') || document.title || 'Medium Article';
-            var author = ldAuthor || getMeta('meta[name="author"]') || (document.querySelector('a[rel="author"]') ? document.querySelector('a[rel="author"]').textContent.trim() : '') || 'Medium Author';
-            var coverUrl = getMeta('meta[property="og:image"]') || getMeta('meta[name="twitter:image"]') || '';
+            function extractFromJsonLd() {
+                var res = { title: '', author: '', image: '' };
+                function inspectNode(node) {
+                    if (!node || typeof node !== 'object') return;
+                    if (Array.isArray(node)) {
+                        node.forEach(inspectNode);
+                        return;
+                    }
+                    if (Array.isArray(node['@graph'])) {
+                        inspectNode(node['@graph']);
+                    }
+                    var typeStr = Array.isArray(node['@type']) ? node['@type'].join(' ') : (node['@type'] || '');
+                    var isArticle = /Article|BlogPosting|NewsArticle|Report|ScholarlyArticle|WebPage/i.test(typeStr) || !!node.headline;
+                    if (isArticle) {
+                        if (!res.title && typeof node.headline === 'string') res.title = node.headline.trim();
+                        if (!res.title && typeof node.name === 'string') res.title = node.name.trim();
+                        if (!res.author && node.author) {
+                            if (typeof node.author === 'string') res.author = node.author.trim();
+                            else if (node.author.name) res.author = String(node.author.name).trim();
+                            else if (Array.isArray(node.author) && node.author[0]) {
+                                res.author = typeof node.author[0] === 'string'
+                                    ? node.author[0].trim()
+                                    : (node.author[0].name ? String(node.author[0].name).trim() : '');
+                            }
+                        }
+                        if (!res.image && node.image) {
+                            if (typeof node.image === 'string') res.image = node.image.trim();
+                            else if (node.image.url) res.image = String(node.image.url).trim();
+                            else if (Array.isArray(node.image) && node.image[0]) {
+                                res.image = typeof node.image[0] === 'string'
+                                    ? node.image[0].trim()
+                                    : (node.image[0].url ? String(node.image[0].url).trim() : '');
+                            }
+                        }
+                    }
+                }
+                document.querySelectorAll('script[type="application/ld+json"]').forEach(function(s) {
+                    try {
+                        inspectNode(JSON.parse(s.textContent));
+                    } catch (e) {}
+                });
+                return res;
+            }
+
+            var ld = extractFromJsonLd();
+            var siteName = getMeta(['meta[property="og:site_name"]', 'meta[name="application-name"]']);
+
+            function cleanDocTitle(raw) {
+                if (!raw) return '';
+                if (siteName) {
+                    var suffixes = [' | ' + siteName, ' - ' + siteName, ' — ' + siteName, ' · ' + siteName];
+                    for (var i = 0; i < suffixes.length; i++) {
+                        if (raw.endsWith(suffixes[i]) && raw.length > suffixes[i].length + 4) {
+                            return raw.slice(0, raw.length - suffixes[i].length).trim();
+                        }
+                    }
+                }
+                return raw.trim();
+            }
+
+            var h1 = document.querySelector('article h1, main h1, h1.post-title, h1.entry-title, .crayons-article__header__meta h1, h1');
+            var title = (h1 ? h1.textContent.trim() : '') ||
+                ld.title ||
+                getMeta(['meta[property="og:title"]', 'meta[name="twitter:title"]', 'meta[name="title"]']) ||
+                cleanDocTitle(document.title);
+
+            function findDomAuthor() {
+                var sels = [
+                    'a[rel="author"]',
+                    '[rel="author"]',
+                    '[itemprop="author"] [itemprop="name"]',
+                    '[itemprop="author"]',
+                    '.byline-names .pencraft',
+                    '.author-name',
+                    '.post-author',
+                    '.entry-author-name',
+                    '[data-testid="authorName"]'
+                ];
+                for (var i = 0; i < sels.length; i++) {
+                    var el = document.querySelector(sels[i]);
+                    if (el) {
+                        var txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+                        if (txt && txt.length >= 2 && txt.length <= 70) return txt;
+                    }
+                }
+                return '';
+            }
+
+            var author = ld.author ||
+                getMeta(['meta[name="author"]', 'meta[property="article:author"]', 'meta[name="parsely-author"]', 'meta[name="byl"]', 'meta[name="twitter:creator"]']) ||
+                findDomAuthor() ||
+                siteName;
+            if (author && author.indexOf('http') === 0) {
+                author = findDomAuthor() || siteName || '';
+            }
+
+            var coverUrl = getMeta([
+                'meta[property="og:image"]',
+                'meta[property="og:image:secure_url"]',
+                'meta[name="twitter:image"]',
+                'meta[name="twitter:image:src"]'
+            ]) || ld.image || '';
+            coverUrl = resolveUrl(coverUrl);
             if (coverUrl.indexOf('miro.medium.com') !== -1 && coverUrl.indexOf('/format:webp/') !== -1) {
                 coverUrl = coverUrl.replace('/format:webp/', '/');
             }
 
-            var root = document.querySelector('article') || document.querySelector('main') || document.body;
+            function paragraphTextLength(el) {
+                if (!el) return 0;
+                var total = 0;
+                el.querySelectorAll('p').forEach(function(p) {
+                    total += (p.textContent || '').trim().length;
+                });
+                return total;
+            }
+
+            function selectArticleRoot() {
+                var host = (location.hostname || '').toLowerCase();
+                if (host.indexOf('medium.com') !== -1) {
+                    var medArticle = document.querySelector('article');
+                    if (medArticle && paragraphTextLength(medArticle) >= 120) return medArticle;
+                }
+
+                // Known long-form publishing platforms
+                var knownSelectors = [
+                    '.available-content .body.markup',
+                    '.body.markup',
+                    '#article-body',
+                    '.crayons-article__body',
+                    '.post-content',
+                    '.entry-content',
+                    '.article-content',
+                    '[itemprop="articleBody"]'
+                ];
+                for (var k = 0; k < knownSelectors.length; k++) {
+                    var known = document.querySelector(knownSelectors[k]);
+                    if (known && paragraphTextLength(known) >= 200) return known;
+                }
+
+                // Readability-inspired container scoring
+                var negativeRe = /comment|meta|footer|header|sidebar|widget|nav|menu|promo|share|social|related|recommend|signup|subscribe|newsletter|cookie|banner|popup|modal|ads?|sponsor/i;
+                var positiveRe = /article|post|entry|content|story|markdown|prose|body|text|blog|reader/i;
+
+                var bestEl = null;
+                var bestScore = -1;
+                var candidates = document.querySelectorAll('article, main, [role="main"], section, div');
+                candidates.forEach(function(el) {
+                    var idClass = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
+                    if (negativeRe.test(idClass) && el.tagName !== 'ARTICLE' && el.tagName !== 'MAIN') return;
+                    if (el.closest('nav, header, footer, aside')) return;
+
+                    var pEls = el.querySelectorAll('p');
+                    if (pEls.length === 0) return;
+
+                    var pLen = 0;
+                    var goodParas = 0;
+                    var commas = 0;
+                    pEls.forEach(function(p) {
+                        var t = (p.textContent || '').trim();
+                        if (t.length >= 25) {
+                            pLen += t.length;
+                            goodParas++;
+                            commas += (t.match(/[,،]/g) || []).length;
+                        }
+                    });
+                    if (pLen < 180) return;
+
+                    var extraLen = 0;
+                    el.querySelectorAll('pre, blockquote').forEach(function(b) {
+                        extraLen += Math.min((b.textContent || '').trim().length, 600);
+                    });
+
+                    var totalTextLen = (el.textContent || '').trim().length || 1;
+                    var linkTextLen = 0;
+                    el.querySelectorAll('a').forEach(function(a) {
+                        linkTextLen += (a.textContent || '').trim().length;
+                    });
+                    var linkDensity = Math.min(linkTextLen / totalTextLen, 1);
+                    if (linkDensity > 0.55) return;
+
+                    var score = (pLen / 20) + (extraLen / 40) + (goodParas * 6) + (commas * 1.5);
+                    if (el.tagName === 'ARTICLE' || el.tagName === 'MAIN' || el.getAttribute('role') === 'main') {
+                        score += 35;
+                    }
+                    if (positiveRe.test(idClass)) score += 20;
+                    if (negativeRe.test(idClass)) score -= 30;
+                    score = score * (1 - linkDensity * 0.8);
+
+                    // Prefer tighter container over full-page wrapper when scores are close
+                    var depthPenalty = totalTextLen > (pLen + extraLen) * 3.5 ? 0.85 : 1.0;
+                    score = score * depthPenalty;
+
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestEl = el;
+                    }
+                });
+
+                return bestEl || document.querySelector('article') || document.querySelector('main') || document.body;
+            }
+
+            var root = selectArticleRoot();
+            if (!root) {
+                return JSON.stringify({ title: title, author: author, coverUrl: coverUrl, html: '', wordCount: 0 });
+            }
+
             var clone = root.cloneNode(true);
 
-            // Remove clutter: scripts, navs, buttons, SVGs, share/clap bars
-            clone.querySelectorAll('script, style, nav, button, svg, iframe, form, input, [role="toolbar"], [data-testid="audioPlayButton"], [data-testid="headerSocialShareButton"], [data-testid="headerBookmarkButton"]').forEach(function(el) {
+            // Remove clutter: scripts, navs, buttons, SVGs, share/clap/subscribe/comment blocks
+            clone.querySelectorAll(
+                'script, style, noscript, nav, footer, aside, button, svg, iframe, form, input, select, textarea, canvas, video, audio, ' +
+                '[role="toolbar"], [role="navigation"], [role="complementary"], [role="banner"], [aria-hidden="true"], ' +
+                '[data-testid="audioPlayButton"], [data-testid="headerSocialShareButton"], [data-testid="headerBookmarkButton"], ' +
+                '.subscription-widget, .subscribe-widget, .newsletter-post-cta, .share-buttons, .social-share, ' +
+                '.comments, #comments, .related-posts, .cookie-banner'
+            ).forEach(function(el) {
                 el.remove();
             });
 
             // Unwrap <picture> elements so only a clean <img> remains for EPUB
             clone.querySelectorAll('picture').forEach(function(pic) {
                 var img = pic.querySelector('img');
-                if (img && pic.parentNode) {
-                    pic.parentNode.replaceChild(img, pic);
+                if (img) {
+                    if (!img.getAttribute('src')) {
+                        var srcEl = pic.querySelector('source[srcset]');
+                        if (srcEl) {
+                            var firstSrc = (srcEl.getAttribute('srcset') || '').split(',')[0].trim().split(' ')[0];
+                            if (firstSrc) img.setAttribute('src', firstSrc);
+                        }
+                    }
+                    if (pic.parentNode) pic.parentNode.replaceChild(img, pic);
                 } else {
                     pic.remove();
                 }
             });
             clone.querySelectorAll('source').forEach(function(s) { s.remove(); });
 
+            function pickBestImageSrc(img) {
+                var candidates = [
+                    img.getAttribute('src'),
+                    img.getAttribute('data-src'),
+                    img.getAttribute('data-lazy-src'),
+                    img.getAttribute('data-original'),
+                    img.getAttribute('data-actualsrc')
+                ];
+                var raw = '';
+                for (var i = 0; i < candidates.length; i++) {
+                    var c = (candidates[i] || '').trim();
+                    if (c && c.indexOf('data:') !== 0 && c.indexOf('blob:') !== 0) {
+                        raw = c;
+                        break;
+                    }
+                }
+                if (!raw) {
+                    var srcset = img.getAttribute('srcset') || img.getAttribute('data-srcset') || '';
+                    if (srcset) {
+                        var parts = srcset.split(',');
+                        raw = parts[parts.length - 1].trim().split(/\s+/)[0] || '';
+                    }
+                }
+                if (!raw || raw.indexOf('data:') === 0 || raw.indexOf('blob:') === 0) return '';
+                return resolveUrl(raw);
+            }
+
+            clone.querySelectorAll('img').forEach(function(img) {
+                var resolved = pickBestImageSrc(img);
+                if (!resolved) {
+                    img.remove();
+                    return;
+                }
+                if (resolved.indexOf('miro.medium.com') !== -1 && resolved.indexOf('/format:webp/') !== -1) {
+                    resolved = resolved.replace('/format:webp/', '/');
+                }
+                img.setAttribute('src', resolved);
+            });
+
+            clone.querySelectorAll('a[href]').forEach(function(a) {
+                var href = a.getAttribute('href') || '';
+                if (href && href.indexOf('#') !== 0 && href.indexOf('mailto:') !== 0 && href.indexOf('javascript:') !== 0) {
+                    a.setAttribute('href', resolveUrl(href));
+                } else if (href.indexOf('javascript:') === 0) {
+                    a.removeAttribute('href');
+                }
+            });
+
             // Clean attributes so EPUB/Kindle XHTML renders cleanly
             clone.querySelectorAll('*').forEach(function(el) {
                 var attrs = Array.from(el.attributes);
                 attrs.forEach(function(attr) {
                     var name = attr.name.toLowerCase();
-                    if (name.startsWith('data-') || name === 'style' || name === 'class' || name === 'srcset' || name === 'sizes' || name === 'loading' || name === 'decoding' || name === 'fetchpriority') {
+                    if (
+                        name.startsWith('data-') ||
+                        name.startsWith('on') ||
+                        name === 'style' ||
+                        name === 'class' ||
+                        name === 'id' ||
+                        name === 'srcset' ||
+                        name === 'sizes' ||
+                        name === 'loading' ||
+                        name === 'decoding' ||
+                        name === 'fetchpriority' ||
+                        name === 'width' ||
+                        name === 'height'
+                    ) {
                         el.removeAttribute(attr.name);
                     }
                 });
             });
 
-            clone.querySelectorAll('img').forEach(function(img) {
-                var src = img.getAttribute('src') || '';
-                if (!src || src.startsWith('data:')) {
-                    img.remove();
-                    return;
-                }
-                // Request non-webp / reasonable width from Medium CDN if applicable
-                if (src.indexOf('miro.medium.com') !== -1 && src.indexOf('/format:webp/') !== -1) {
-                    img.setAttribute('src', src.replace('/format:webp/', '/'));
-                }
-            });
+            var textContent = (clone.textContent || '').replace(/\s+/g, ' ').trim();
+            var wordCount = textContent ? textContent.split(' ').filter(Boolean).length : 0;
 
-            // Serialize as valid XHTML (self-closing void tags, proper UTF-8 characters, no broken entities)
-            var xhtml = new XMLSerializer().serializeToString(clone);
+            // Serialize as valid XHTML (self-closing void tags, proper UTF-8 characters)
+            var xhtml = textContent.length >= 40 ? new XMLSerializer().serializeToString(clone) : '';
 
             return JSON.stringify({
                 title: title,
                 author: author,
                 coverUrl: coverUrl,
-                html: xhtml
+                html: xhtml,
+                wordCount: wordCount
             });
         })();
     """.trimIndent()
