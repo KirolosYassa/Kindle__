@@ -41,6 +41,14 @@ class AccountSettingsActivity : AppCompatActivity() {
     private lateinit var alignToggleGroup: MaterialButtonToggleGroup
     private lateinit var includeImagesSwitch: MaterialSwitch
 
+    private lateinit var ocrLangToggleGroup: MaterialButtonToggleGroup
+    private lateinit var visionOcrSwitch: MaterialSwitch
+    private lateinit var savedOcrSummary: TextView
+    private lateinit var unlockOcrEditButton: MaterialButton
+    private lateinit var ocrEditGroup: View
+    private lateinit var geminiApiKeyInput: TextInputEditText
+    private lateinit var geminiModelInput: TextInputEditText
+
     private val prefs by lazy { getSharedPreferences("m2k_prefs", MODE_PRIVATE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,9 +77,18 @@ class AccountSettingsActivity : AppCompatActivity() {
         alignToggleGroup = findViewById(R.id.alignToggleGroup)
         includeImagesSwitch = findViewById(R.id.includeImagesSwitch)
 
+        ocrLangToggleGroup = findViewById(R.id.ocrLangToggleGroup)
+        visionOcrSwitch = findViewById(R.id.visionOcrSwitch)
+        savedOcrSummary = findViewById(R.id.savedOcrSummary)
+        unlockOcrEditButton = findViewById(R.id.unlockOcrEditButton)
+        ocrEditGroup = findViewById(R.id.ocrEditGroup)
+        geminiApiKeyInput = findViewById(R.id.geminiApiKeyInput)
+        geminiModelInput = findViewById(R.id.geminiModelInput)
+
         loadSettings()
         refreshSummaryAndLockState(lockFields = true)
         setupReaderFormatting()
+        setupOcrSettings()
 
         autoEmailSwitch.setOnCheckedChangeListener { _, isChecked ->
             if (isChecked && !hasCompleteCredentials()) {
@@ -206,6 +223,95 @@ class AccountSettingsActivity : AppCompatActivity() {
 
         includeImagesSwitch.setOnCheckedChangeListener { _, isChecked ->
             ReaderSettings.save(this, ReaderSettings.load(this).copy(includeBodyImages = isChecked))
+        }
+    }
+
+    private fun setupOcrSettings() {
+        val current = OcrSettings.load(this)
+        ocrLangToggleGroup.check(
+            when (current.tesseractLangs) {
+                OcrSettings.LANG_ARA -> R.id.ocrLangAraBtn
+                OcrSettings.LANG_ENG -> R.id.ocrLangEngBtn
+                else -> R.id.ocrLangBothBtn
+            }
+        )
+        geminiApiKeyInput.setText(current.geminiApiKey)
+        geminiModelInput.setText(current.geminiModel)
+        visionOcrSwitch.isChecked = current.useVisionOcr()
+        refreshOcrSummaryAndLockState(lockFields = true)
+
+        ocrLangToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val langs = when (checkedId) {
+                R.id.ocrLangAraBtn -> OcrSettings.LANG_ARA
+                R.id.ocrLangEngBtn -> OcrSettings.LANG_ENG
+                else -> OcrSettings.LANG_ARA_ENG
+            }
+            OcrSettings.setTesseractLangs(this, langs)
+        }
+
+        visionOcrSwitch.setOnCheckedChangeListener { _, isChecked ->
+            val latest = OcrSettings.load(this)
+            if (isChecked && !latest.isVisionConfigured()) {
+                visionOcrSwitch.isChecked = false
+                refreshOcrSummaryAndLockState(lockFields = false)
+                Toast.makeText(this, "Enter & save your Gemini API key first.", Toast.LENGTH_SHORT).show()
+            } else {
+                OcrSettings.setVisionEnabled(this, isChecked)
+                refreshOcrSummaryAndLockState(lockFields = true)
+            }
+        }
+
+        unlockOcrEditButton.setOnClickListener {
+            val unlocked = ocrEditGroup.visibility == View.VISIBLE
+            refreshOcrSummaryAndLockState(lockFields = unlocked)
+        }
+
+        findViewById<MaterialButton>(R.id.saveOcrSettingsButton).setOnClickListener {
+            val key = geminiApiKeyInput.text?.toString().orEmpty().trim()
+            val model = geminiModelInput.text?.toString().orEmpty().trim()
+                .ifBlank { OcrSettings.DEFAULT_GEMINI_MODEL }
+            val hasKey = key.isNotBlank()
+            OcrSettings.saveVisionConfig(this, key, model, enabled = hasKey)
+            visionOcrSwitch.isChecked = hasKey
+            refreshOcrSummaryAndLockState(lockFields = true)
+            Toast.makeText(
+                this,
+                if (hasKey) "Vision API key saved & locked." else "Saved (no API key — offline Tesseract active).",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        findViewById<MaterialButton>(R.id.clearOcrSettingsButton).setOnClickListener {
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Reset Stored Gemini API Key?")
+                .setMessage("This deletes your saved Gemini API key. Scanned PDFs will continue using 100% offline Tesseract OCR.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Reset") { _, _ ->
+                    geminiApiKeyInput.setText("")
+                    geminiModelInput.setText(OcrSettings.DEFAULT_GEMINI_MODEL)
+                    visionOcrSwitch.isChecked = false
+                    OcrSettings.clearVisionKey(this)
+                    refreshOcrSummaryAndLockState(lockFields = true)
+                    Toast.makeText(this, "Vision API key reset.", Toast.LENGTH_SHORT).show()
+                }
+                .show()
+        }
+    }
+
+    private fun refreshOcrSummaryAndLockState(lockFields: Boolean) {
+        val ocr = OcrSettings.load(this)
+        savedOcrSummary.text = if (ocr.isVisionConfigured()) {
+            "API Key: ••••••••••••••••\nModel: ${ocr.geminiModel}"
+        } else {
+            "No Vision API key saved. Scanned PDFs use 100% offline Tesseract OCR (${ocr.langDisplayName()})."
+        }
+
+        ocrEditGroup.visibility = if (lockFields) View.GONE else View.VISIBLE
+        unlockOcrEditButton.text = if (lockFields) {
+            "Unlock & Edit Vision API Key"
+        } else {
+            "Lock Vision API Key View"
         }
     }
 
