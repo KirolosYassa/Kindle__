@@ -11,6 +11,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.text.Layout
 import android.text.StaticLayout
+import android.text.TextDirectionHeuristics
 import android.text.TextPaint
 import android.text.TextUtils
 import kotlinx.coroutines.Dispatchers
@@ -41,12 +42,19 @@ object EpubBuilder {
         val baseDir = File(context.filesDir, "epubs").apply { mkdirs() }
         val entryFolder = File(baseDir, UUID.randomUUID().toString().take(8)).apply { mkdirs() }
         val safeName = article.title
-            .replace(Regex("[^a-zA-Z0-9._-]+"), "_")
+            .replace(Regex("[^\\p{L}\\p{N}._-]+"), "_")
             .trim('_')
             .take(60)
-            .ifBlank { "article" }
+            .ifBlank { "book" }
         val outFile = File(entryFolder, "$safeName.epub")
         val bookId = "urn:uuid:${UUID.randomUUID()}"
+
+        val isRtl = article.isRtl || ArticleTextUtils.isPredominantlyRtl(article.htmlBody)
+        val hasArabic = ArticleTextUtils.containsArabic(article.title) ||
+            ArticleTextUtils.containsArabic(article.htmlBody)
+        val lang = if (hasArabic) "ar" else "en"
+        val dirAttr = if (isRtl) """ dir="rtl"""" else ""
+        val spineDirAttr = if (isRtl) """ page-progression-direction="rtl"""" else ""
 
         val readingStats = article.formattedReadingStats()
         val escTitle = escapeXml(article.title)
@@ -70,7 +78,8 @@ object EpubBuilder {
             thumbnailBytes = rawCoverBytes,
             title = article.title,
             author = article.author,
-            readingStats = readingStats
+            readingStats = readingStats,
+            isRtl = isRtl || ArticleTextUtils.containsArabic(article.title)
         )
 
         val coverMeta = """<meta name="cover" content="cover-image"/>"""
@@ -106,11 +115,11 @@ object EpubBuilder {
                 """.trimIndent()
             )
 
-            // 3. OEBPS/style.css (driven by ReaderSettings)
+            // 3. OEBPS/style.css (driven by ReaderSettings + RTL awareness)
             writeTextEntry(
                 zip,
                 "OEBPS/style.css",
-                buildCss(settings)
+                buildCss(settings, isRtl)
             )
 
             // 4. OEBPS/article.xhtml
@@ -120,13 +129,13 @@ object EpubBuilder {
                 """
                 <?xml version="1.0" encoding="UTF-8"?>
                 <!DOCTYPE html>
-                <html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">
+                <html xmlns="http://www.w3.org/1999/xhtml" xml:lang="$lang" lang="$lang"$dirAttr>
                 <head>
                   <meta charset="UTF-8"/>
                   <title>$escTitle</title>
                   <link rel="stylesheet" type="text/css" href="style.css"/>
                 </head>
-                <body>
+                <body$dirAttr>
                   <div class="meta">
                     <div><strong>$escTitle</strong></div>
                     <div>By $escAuthor</div>
@@ -146,7 +155,7 @@ object EpubBuilder {
                 """
                 <?xml version="1.0" encoding="UTF-8"?>
                 <!DOCTYPE html>
-                <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="en">
+                <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="$lang"$dirAttr>
                 <head>
                   <meta charset="UTF-8"/>
                   <title>Table of Contents</title>
@@ -202,7 +211,7 @@ object EpubBuilder {
                     <dc:title>$escTitle</dc:title>
                     <dc:creator>$escAuthor</dc:creator>
                     <dc:description>$escStats</dc:description>
-                    <dc:language>en</dc:language>
+                    <dc:language>$lang</dc:language>
                     $coverMeta
                   </metadata>
                   <manifest>
@@ -213,7 +222,7 @@ object EpubBuilder {
                     $coverManifestItem
                     $imageManifestItems
                   </manifest>
-                  <spine toc="ncx">
+                  <spine toc="ncx"$spineDirAttr>
                     <itemref idref="article"/>
                   </spine>
                   <guide>
@@ -238,12 +247,40 @@ object EpubBuilder {
         outFile
     }
 
-    private fun buildCss(settings: ReaderSettings): String = """
+    private fun buildCss(settings: ReaderSettings, isRtl: Boolean): String {
+        val effectiveFont = if (isRtl) {
+            if (settings.fontFamily == ReaderSettings.FONT_SANS) "sans-serif" else "serif"
+        } else {
+            settings.cssFontFamily()
+        }
+        val effectiveAlign = if (isRtl && settings.textAlign != ReaderSettings.ALIGN_JUSTIFY) {
+            "right"
+        } else {
+            settings.textAlign
+        }
+        val headingAlign = if (isRtl) "right" else "left"
+        val dirRule = if (isRtl) "direction: rtl;" else ""
+        val quoteRule = if (isRtl) {
+            """
+            border-right: 3px solid #888;
+            border-left: none;
+            padding-right: 1em;
+            padding-left: 0;
+            """.trimIndent()
+        } else {
+            """
+            border-left: 3px solid #888;
+            padding-left: 1em;
+            """.trimIndent()
+        }
+
+        return """
         body {
-          font-family: ${settings.cssFontFamily()};
+          font-family: $effectiveFont;
           line-height: ${settings.lineHeight};
           margin: ${settings.marginEm}em;
-          text-align: ${settings.textAlign};
+          text-align: $effectiveAlign;
+          $dirRule
           color: #111;
         }
         h1, h2, h3, h4 {
@@ -251,7 +288,7 @@ object EpubBuilder {
           line-height: 1.25;
           margin-top: 1.2em;
           margin-bottom: 0.4em;
-          text-align: left;
+          text-align: $headingAlign;
         }
         .meta {
           font-family: sans-serif;
@@ -260,13 +297,12 @@ object EpubBuilder {
           margin-bottom: 1.5em;
           border-bottom: 1px solid #ddd;
           padding-bottom: 0.8em;
-          text-align: left;
+          text-align: $headingAlign;
           word-break: break-word;
         }
         blockquote {
-          border-left: 3px solid #888;
+          $quoteRule
           margin: 1em 0;
-          padding-left: 1em;
           font-style: italic;
         }
         pre, code {
@@ -274,6 +310,7 @@ object EpubBuilder {
           font-size: 0.88em;
           background: #f4f4f4;
           padding: 0.15em 0.3em;
+          direction: ltr;
           text-align: left;
         }
         pre {
@@ -300,7 +337,7 @@ object EpubBuilder {
         th, td {
           border: 1px solid #ccc;
           padding: 0.4em 0.6em;
-          text-align: left;
+          text-align: $headingAlign;
         }
         img {
           max-width: 100%;
@@ -309,12 +346,14 @@ object EpubBuilder {
           margin: 1em auto;
         }
     """.trimIndent()
+    }
 
     private fun renderCompositeCover(
         thumbnailBytes: ByteArray?,
         title: String,
         author: String,
-        readingStats: String
+        readingStats: String,
+        isRtl: Boolean = false
     ): ByteArray {
         val width = 800
         val height = 1200
@@ -368,6 +407,9 @@ object EpubBuilder {
         val titleLayout = StaticLayout.Builder
             .obtain(title, 0, title.length, titlePaint, textWidth)
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+            .setTextDirection(
+                if (isRtl) TextDirectionHeuristics.ANYRTL_LTR else TextDirectionHeuristics.FIRSTSTRONG_LTR
+            )
             .setLineSpacing(6f, 1.0f)
             .setMaxLines(if (hasThumb) 4 else 6)
             .setEllipsize(TextUtils.TruncateAt.END)

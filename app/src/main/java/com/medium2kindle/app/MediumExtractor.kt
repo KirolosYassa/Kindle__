@@ -30,7 +30,8 @@ data class ExtractedArticle(
     val sourceUrl: String,
     val coverUrl: String = "",
     val wordCount: Int = 0,
-    val readingTimeMinutes: Int = 1
+    val readingTimeMinutes: Int = 1,
+    val isRtl: Boolean = false
 ) {
     fun formattedReadingStats(): String =
         ArticleTextUtils.formatReadingStats(effectiveWordCount(), effectiveReadingMinutes())
@@ -72,6 +73,39 @@ object ArticleTextUtils {
         val safeMins = readingMinutes.coerceAtLeast(1)
         val formattedWords = NumberFormat.getIntegerInstance(Locale.US).format(safeWords)
         return "$safeMins min read • $formattedWords words"
+    }
+
+    fun isRtlChar(c: Char): Boolean {
+        val code = c.code
+        return (code in 0x0600..0x06FF) ||
+            (code in 0x0750..0x077F) ||
+            (code in 0x08A0..0x08FF) ||
+            (code in 0xFB50..0xFDFF) ||
+            (code in 0xFE70..0xFEFF) ||
+            (code in 0x0590..0x05FF)
+    }
+
+    fun containsArabic(text: String): Boolean = text.any { c ->
+        val code = c.code
+        (code in 0x0600..0x06FF) || (code in 0x0750..0x077F) || (code in 0x08A0..0x08FF) ||
+            (code in 0xFB50..0xFDFF) || (code in 0xFE70..0xFEFF)
+    }
+
+    fun isPredominantlyRtl(htmlOrText: String): Boolean {
+        if (htmlOrText.isBlank()) return false
+        val plain = htmlOrText.replace(Regex("<[^>]+>"), " ")
+        var rtlCount = 0
+        var ltrCount = 0
+        for (c in plain) {
+            if (isRtlChar(c)) {
+                rtlCount++
+            } else if ((c in 'A'..'Z') || (c in 'a'..'z')) {
+                ltrCount++
+            }
+            if (rtlCount + ltrCount >= 2000) break
+        }
+        if (rtlCount == 0) return false
+        return rtlCount * 4 >= (rtlCount + ltrCount)
     }
 }
 
@@ -299,6 +333,7 @@ object MediumExtractor {
         val html = obj.optString("html")
         val coverUrl = obj.optString("coverUrl").trim()
         val jsWordCount = obj.optInt("wordCount", 0)
+        val jsIsRtl = obj.optBoolean("isRtl", false)
 
         if (html.isBlank()) {
             val hint = if (isMedium) {
@@ -311,6 +346,7 @@ object MediumExtractor {
 
         val wordCount = if (jsWordCount > 0) jsWordCount else ArticleTextUtils.countWordsFromHtml(html)
         val readingMinutes = ArticleTextUtils.estimateReadingMinutes(wordCount)
+        val isRtl = jsIsRtl || ArticleTextUtils.isPredominantlyRtl(html)
 
         return ExtractedArticle(
             title = title,
@@ -319,7 +355,8 @@ object MediumExtractor {
             sourceUrl = sourceUrl,
             coverUrl = coverUrl,
             wordCount = wordCount,
-            readingTimeMinutes = readingMinutes
+            readingTimeMinutes = readingMinutes,
+            isRtl = isRtl
         )
     }
 
@@ -660,12 +697,17 @@ object MediumExtractor {
             // Serialize as valid XHTML (self-closing void tags, proper UTF-8 characters)
             var xhtml = textContent.length >= 40 ? new XMLSerializer().serializeToString(clone) : '';
 
+            var docDir = (document.documentElement.getAttribute('dir') || document.body.getAttribute('dir') || '').toLowerCase();
+            var docLang = (document.documentElement.getAttribute('lang') || '').toLowerCase();
+            var isRtl = docDir === 'rtl' || docLang.indexOf('ar') === 0 || docLang.indexOf('he') === 0 || docLang.indexOf('fa') === 0 || docLang.indexOf('ur') === 0;
+
             return JSON.stringify({
                 title: title,
                 author: author,
                 coverUrl: coverUrl,
                 html: xhtml,
-                wordCount: wordCount
+                wordCount: wordCount,
+                isRtl: isRtl
             });
         })();
     """.trimIndent()
