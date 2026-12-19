@@ -3,6 +3,16 @@ package com.medium2kindle.app
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.text.TextUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -38,21 +48,15 @@ object EpubBuilder {
         val escUrl = escapeXml(article.sourceUrl)
 
         val (xhtmlBody, embeddedImages) = embedRemoteImages(sanitizeToXhtml(article.htmlBody))
-        val coverBytes = article.coverUrl
+        val rawCoverBytes = article.coverUrl
             .takeIf { it.startsWith("http://") || it.startsWith("https://") }
             ?.let { downloadAsKindleJpeg(it) }
             ?: embeddedImages.firstOrNull()?.bytes
 
-        val coverMeta = if (coverBytes != null) {
-            """<meta name="cover" content="cover-image"/>"""
-        } else {
-            ""
-        }
-        val coverManifestItem = if (coverBytes != null) {
-            """<item id="cover-image" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>"""
-        } else {
-            ""
-        }
+        val coverBytes = renderCompositeCover(rawCoverBytes, article.title, article.author)
+
+        val coverMeta = """<meta name="cover" content="cover-image"/>"""
+        val coverManifestItem = """<item id="cover-image" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>"""
         val imageManifestItems = embeddedImages.joinToString("\n") { img ->
             """<item id="${img.id}" href="${img.href}" media-type="image/jpeg"/>"""
         }
@@ -160,7 +164,7 @@ object EpubBuilder {
                 """.trimIndent()
             )
 
-            // 5. OEBPS/nav.xhtml
+            // 5. OEBPS/nav.xhtml (includes landmarks bodymatter pointing directly to article.xhtml)
             writeTextEntry(
                 zip,
                 "OEBPS/nav.xhtml",
@@ -177,6 +181,11 @@ object EpubBuilder {
                     <h1>Contents</h1>
                     <ol>
                       <li><a href="article.xhtml">$escTitle</a></li>
+                    </ol>
+                  </nav>
+                  <nav epub:type="landmarks" id="landmarks">
+                    <ol>
+                      <li><a epub:type="bodymatter" href="article.xhtml">Start Reading</a></li>
                     </ol>
                   </nav>
                 </body>
@@ -206,7 +215,7 @@ object EpubBuilder {
                 """.trimIndent()
             )
 
-            // 7. OEBPS/content.opf
+            // 7. OEBPS/content.opf (includes <guide> text reference so Kindle opens directly to article.xhtml)
             writeTextEntry(
                 zip,
                 "OEBPS/content.opf",
@@ -231,16 +240,18 @@ object EpubBuilder {
                   <spine toc="ncx">
                     <itemref idref="article"/>
                   </spine>
+                  <guide>
+                    <reference type="text" title="Start" href="article.xhtml"/>
+                  </guide>
                 </package>
                 """.trimIndent()
             )
 
             // 8. OEBPS/cover.jpg & OEBPS/images/*
-            if (coverBytes != null) {
-                zip.putNextEntry(ZipEntry("OEBPS/cover.jpg"))
-                zip.write(coverBytes)
-                zip.closeEntry()
-            }
+            zip.putNextEntry(ZipEntry("OEBPS/cover.jpg"))
+            zip.write(coverBytes)
+            zip.closeEntry()
+
             embeddedImages.forEach { img ->
                 zip.putNextEntry(ZipEntry("OEBPS/${img.href}"))
                 zip.write(img.bytes)
@@ -249,6 +260,96 @@ object EpubBuilder {
         }
 
         outFile
+    }
+
+    private fun renderCompositeCover(
+        thumbnailBytes: ByteArray?,
+        title: String,
+        author: String
+    ): ByteArray {
+        val width = 800
+        val height = 1200
+        val cover = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(cover)
+
+        // Base dark slate background
+        canvas.drawColor(Color.parseColor("#181C24"))
+
+        val thumb = thumbnailBytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+        val textTop: Float
+
+        if (thumb != null) {
+            val imageHeight = 620
+            val dst = RectF(0f, 0f, width.toFloat(), imageHeight.toFloat())
+            val srcRatio = thumb.width.toFloat() / thumb.height.toFloat()
+            val dstRatio = width.toFloat() / imageHeight.toFloat()
+
+            val srcRect = if (srcRatio > dstRatio) {
+                val cropW = (thumb.height * dstRatio).toInt().coerceAtLeast(1)
+                val left = ((thumb.width - cropW) / 2).coerceAtLeast(0)
+                Rect(left, 0, (left + cropW).coerceAtMost(thumb.width), thumb.height)
+            } else {
+                val cropH = (thumb.width / dstRatio).toInt().coerceAtLeast(1)
+                val top = ((thumb.height - cropH) / 2).coerceAtLeast(0)
+                Rect(0, top, thumb.width, (top + cropH).coerceAtMost(thumb.height))
+            }
+
+            canvas.drawBitmap(thumb, srcRect, dst, Paint(Paint.FILTER_BITMAP_FLAG))
+            thumb.recycle()
+
+            // Medium green accent divider bar
+            val barPaint = Paint().apply { color = Color.parseColor("#1A8917") }
+            canvas.drawRect(0f, imageHeight.toFloat(), width.toFloat(), (imageHeight + 10).toFloat(), barPaint)
+            textTop = (imageHeight + 54).toFloat()
+        } else {
+            val barPaint = Paint().apply { color = Color.parseColor("#1A8917") }
+            canvas.drawRect(56f, 120f, 176f, 132f, barPaint)
+            textTop = 180f
+        }
+
+        val padX = 56
+        val textWidth = width - padX * 2
+
+        val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = if (thumb != null) 46f else 56f
+            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+        }
+        val titleLayout = StaticLayout.Builder
+            .obtain(title, 0, title.length, titlePaint, textWidth)
+            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+            .setLineSpacing(8f, 1.0f)
+            .setMaxLines(if (thumb != null) 5 else 7)
+            .setEllipsize(TextUtils.TruncateAt.END)
+            .build()
+
+        canvas.save()
+        canvas.translate(padX.toFloat(), textTop)
+        titleLayout.draw(canvas)
+        canvas.restore()
+
+        val authorPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#C2CAD8")
+            textSize = 32f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        }
+        val authorText = "By $author"
+        val authorLayout = StaticLayout.Builder
+            .obtain(authorText, 0, authorText.length, authorPaint, textWidth)
+            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+            .setMaxLines(2)
+            .setEllipsize(TextUtils.TruncateAt.END)
+            .build()
+
+        canvas.save()
+        canvas.translate(padX.toFloat(), (height - 130).toFloat())
+        authorLayout.draw(canvas)
+        canvas.restore()
+
+        val out = ByteArrayOutputStream()
+        cover.compress(Bitmap.CompressFormat.JPEG, 88, out)
+        cover.recycle()
+        return out.toByteArray()
     }
 
     private fun embedRemoteImages(xhtml: String): Pair<String, List<EmbeddedImage>> {
