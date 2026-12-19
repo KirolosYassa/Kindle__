@@ -101,10 +101,10 @@ object EpubExporter {
     private fun buildCleanFileName(preferredTitle: String, fallbackName: String): String {
         val base = preferredTitle
             .ifBlank { fallbackName.removeSuffix(".epub") }
-            .replace(Regex("[^a-zA-Z0-9._-]+"), "_")
+            .replace(Regex("[^\\p{L}\\p{N}._-]+"), "_")
             .trim('_')
             .take(60)
-            .ifBlank { "article" }
+            .ifBlank { "book" }
         return if (base.endsWith(".epub", ignoreCase = true)) base else "$base.epub"
     }
 

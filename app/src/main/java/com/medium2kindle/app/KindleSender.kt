@@ -18,6 +18,7 @@ import javax.mail.internet.InternetAddress
 import javax.mail.internet.MimeBodyPart
 import javax.mail.internet.MimeMessage
 import javax.mail.internet.MimeMultipart
+import javax.mail.internet.MimeUtility
 
 data class SmtpConfig(
     val kindleEmail: String,
@@ -77,6 +78,18 @@ object KindleSender {
         epubFile: File,
         article: ExtractedArticle,
         config: SmtpConfig
+    ) = sendFileViaSmtp(
+        file = epubFile,
+        subjectText = "${article.title} - ${article.author}",
+        bodyText = "Converted to EPUB: ${article.title} by ${article.author} (${article.formattedReadingStats()})",
+        config = config
+    )
+
+    suspend fun sendFileViaSmtp(
+        file: File,
+        subjectText: String,
+        bodyText: String,
+        config: SmtpConfig
     ) = withContext(Dispatchers.IO) {
         val props = Properties().apply {
             put("mail.smtp.auth", "true")
@@ -84,8 +97,8 @@ object KindleSender {
             put("mail.smtp.host", config.smtpHost)
             put("mail.smtp.port", config.smtpPort)
             put("mail.smtp.connectiontimeout", "15000")
-            put("mail.smtp.timeout", "20000")
-            put("mail.smtp.writetimeout", "20000")
+            put("mail.smtp.timeout", "30000")
+            put("mail.smtp.writetimeout", "30000")
         }
 
         val session = Session.getInstance(props, object : Authenticator() {
@@ -93,17 +106,23 @@ object KindleSender {
                 PasswordAuthentication(config.senderEmail, config.appPassword)
         })
 
+        val encodedFileName = try {
+            MimeUtility.encodeText(file.name, "UTF-8", null)
+        } catch (_: Exception) {
+            file.name
+        }
+
         val message = MimeMessage(session).apply {
             setFrom(InternetAddress(config.senderEmail))
             setRecipients(Message.RecipientType.TO, InternetAddress.parse(config.kindleEmail))
-            subject = "${article.title} - ${article.author}"
+            setSubject(subjectText, "UTF-8")
 
             val textPart = MimeBodyPart().apply {
-                setText("Article converted to EPUB: ${article.title} by ${article.author} (${article.formattedReadingStats()})")
+                setText(bodyText, "UTF-8")
             }
             val filePart = MimeBodyPart().apply {
-                dataHandler = DataHandler(FileDataSource(epubFile))
-                fileName = epubFile.name
+                dataHandler = DataHandler(FileDataSource(file))
+                fileName = encodedFileName
             }
             setContent(MimeMultipart().apply {
                 addBodyPart(textPart)

@@ -69,10 +69,16 @@ object EpubBuilder {
             stripBodyImages(sanitizedBody) to emptyList()
         }
 
-        val rawCoverBytes = article.coverUrl
-            .takeIf { it.startsWith("http://") || it.startsWith("https://") }
-            ?.let { downloadAsKindleJpeg(it) }
-            ?: embeddedImages.firstOrNull()?.bytes
+        val rawCoverBytes = when {
+            article.coverUrl.startsWith("file://") -> {
+                val localCover = android.net.Uri.parse(article.coverUrl).path?.let { File(it) }
+                localCover?.takeIf { it.exists() }?.readBytes()
+            }
+            article.coverUrl.startsWith("http://") || article.coverUrl.startsWith("https://") -> {
+                downloadAsKindleJpeg(article.coverUrl)
+            }
+            else -> null
+        } ?: embeddedImages.firstOrNull()?.bytes
 
         val coverBytes = renderCompositeCover(
             thumbnailBytes = rawCoverBytes,
