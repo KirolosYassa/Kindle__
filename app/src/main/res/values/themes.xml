@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.Medium2Kindle" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/brand_green</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSurface">@color/card_surface</item>
+        <item name="android:windowBackground">@color/paper_bg</item>
+        <item name="android:statusBarColor">@color/brand_ink</item>
+    </style>
+</resources>
