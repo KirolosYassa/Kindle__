@@ -57,6 +57,22 @@ object KindleSender {
         }
     }
 
+    fun shareEpubChooser(context: Context, epubFile: File, title: String) {
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            epubFile
+        )
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/epub+zip"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, title)
+            putExtra(Intent.EXTRA_TITLE, title)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "Open or Share EPUB"))
+    }
+
     suspend fun sendViaSmtp(
         epubFile: File,
         article: ExtractedArticle,
@@ -67,6 +83,9 @@ object KindleSender {
             put("mail.smtp.starttls.enable", "true")
             put("mail.smtp.host", config.smtpHost)
             put("mail.smtp.port", config.smtpPort)
+            put("mail.smtp.connectiontimeout", "15000")
+            put("mail.smtp.timeout", "20000")
+            put("mail.smtp.writetimeout", "20000")
         }
 
         val session = Session.getInstance(props, object : Authenticator() {
@@ -80,7 +99,7 @@ object KindleSender {
             subject = "${article.title} - ${article.author}"
 
             val textPart = MimeBodyPart().apply {
-                setText("Medium article converted to EPUB: ${article.title} by ${article.author}")
+                setText("Article converted to EPUB: ${article.title} by ${article.author} (${article.formattedReadingStats()})")
             }
             val filePart = MimeBodyPart().apply {
                 dataHandler = DataHandler(FileDataSource(epubFile))
