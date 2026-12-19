@@ -16,6 +16,7 @@ object SyncScheduler {
     private const val PERIODIC_WORK_NAME = "medium_collection_sync"
     private const val IMMEDIATE_WORK_NAME = "medium_collection_sync_now"
     const val QUEUE_WORK_NAME = "article_queue_worker"
+    const val BOOK_WORK_NAME = "book_conversion_worker"
 
     fun reschedule(context: Context) {
         val collections = CollectionStore.getCollections(context)
@@ -66,6 +67,29 @@ object SyncScheduler {
             .build()
         WorkManager.getInstance(context).enqueueUniqueWork(
             QUEUE_WORK_NAME,
+            ExistingWorkPolicy.APPEND_OR_REPLACE,
+            request
+        )
+    }
+
+    fun enqueueBookConversion(
+        context: Context,
+        filePath: String,
+        displayName: String,
+        ext: String,
+        pdfMode: String
+    ) {
+        val data = androidx.work.workDataOf(
+            BookConversionWorker.KEY_FILE_PATH to filePath,
+            BookConversionWorker.KEY_DISPLAY_NAME to displayName,
+            BookConversionWorker.KEY_FILE_EXT to ext,
+            BookConversionWorker.KEY_PDF_MODE to pdfMode
+        )
+        val request = OneTimeWorkRequestBuilder<BookConversionWorker>()
+            .setInputData(data)
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            BOOK_WORK_NAME,
             ExistingWorkPolicy.APPEND_OR_REPLACE,
             request
         )

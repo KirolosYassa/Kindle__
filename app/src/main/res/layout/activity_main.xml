@@ -136,6 +136,18 @@
                             android:textColor="@color/brand_green_text"
                             android:textSize="14sp"
                             app:strokeColor="@color/brand_green"
+                            app:cornerRadius="14dp"
+                            android:layout_marginBottom="10dp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/importBookButton"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="46dp"
+                            android:text="Import Book / PDF (OCR &amp; RTL EPUB)"
+                            android:textColor="@color/text_primary"
+                            android:textSize="14sp"
+                            app:strokeColor="@color/input_stroke"
                             app:cornerRadius="14dp" />
 
                     </LinearLayout>
@@ -473,6 +485,44 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
                         android:text="Serif • 1.55x • 1.2em • Images on"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="13sp" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
+            <com.google.android.material.card.MaterialCardView
+                android:id="@+id/ocrSettingsRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="12dp"
+                android:clickable="true"
+                android:focusable="true"
+                app:cardBackgroundColor="@color/paper_bg"
+                app:cardCornerRadius="14dp"
+                app:cardElevation="0dp"
+                app:strokeColor="@color/divider_subtle"
+                app:strokeWidth="1dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="16dp">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="PDF &amp; Book OCR"
+                        android:textColor="@color/text_primary"
+                        android:textSize="16sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/sidebarOcrSummary"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:text="Offline Tesseract (Arabic + English)"
                         android:textColor="@color/text_secondary"
                         android:textSize="13sp" />
                 </LinearLayout>

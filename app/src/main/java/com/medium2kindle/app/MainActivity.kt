@@ -5,9 +5,12 @@ import android.content.Intent
 import android.graphics.Typeface
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.text.TextUtils
 import android.view.View
+import android.webkit.MimeTypeMap
 import android.webkit.WebView
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -17,18 +20,24 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import androidx.core.view.GravityCompat
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.lifecycle.lifecycleScope
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.textfield.TextInputEditText
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.util.UUID
 import javax.mail.MessagingException
 
 class MainActivity : AppCompatActivity() {
@@ -38,6 +47,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var modeBadge: TextView
     private lateinit var sidebarAccountSummary: TextView
     private lateinit var sidebarFormattingSummary: TextView
+    private lateinit var sidebarOcrSummary: TextView
     private lateinit var sidebarCollectionsSummary: TextView
     private lateinit var statusText: TextView
     private lateinit var progressBar: ProgressBar
@@ -56,6 +66,7 @@ class MainActivity : AppCompatActivity() {
     private var latestEpubFile: File? = null
     private var latestArticleTitle: String = ""
     private var pendingSafExportFile: File? = null
+    private var observingBookResult: Boolean = false
 
     private val prefs by lazy { getSharedPreferences("m2k_prefs", MODE_PRIVATE) }
 
@@ -77,6 +88,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val importDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            handleImportedBookUri(uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -86,6 +105,7 @@ class MainActivity : AppCompatActivity() {
         modeBadge = findViewById(R.id.modeBadge)
         sidebarAccountSummary = findViewById(R.id.sidebarAccountSummary)
         sidebarFormattingSummary = findViewById(R.id.sidebarFormattingSummary)
+        sidebarOcrSummary = findViewById(R.id.sidebarOcrSummary)
         sidebarCollectionsSummary = findViewById(R.id.sidebarCollectionsSummary)
         statusText = findViewById(R.id.statusText)
         progressBar = findViewById(R.id.progressBar)
@@ -118,6 +138,14 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
+        findViewById<View>(R.id.ocrSettingsRow).setOnClickListener {
+            drawerLayout.closeDrawer(GravityCompat.START)
+            startActivity(
+                Intent(this, AccountSettingsActivity::class.java)
+                    .putExtra(AccountSettingsActivity.EXTRA_FOCUS_OCR, true)
+            )
+        }
+
         findViewById<View>(R.id.watchedCollectionsRow).setOnClickListener {
             drawerLayout.closeDrawer(GravityCompat.START)
             startActivity(Intent(this, WatchedCollectionsActivity::class.java))
@@ -143,6 +171,19 @@ class MainActivity : AppCompatActivity() {
             } else {
                 enqueueArticleUrl(url)
             }
+        }
+
+        findViewById<MaterialButton>(R.id.importBookButton).setOnClickListener {
+            importDocumentLauncher.launch(
+                arrayOf(
+                    "application/pdf",
+                    "application/epub+zip",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "text/plain",
+                    "text/html",
+                    "application/octet-stream"
+                )
+            )
         }
 
         findViewById<MaterialButton>(R.id.runQueueButton).setOnClickListener {
@@ -201,6 +242,46 @@ class MainActivity : AppCompatActivity() {
                 renderHistory()
             }
 
+        WorkManager.getInstance(this)
+            .getWorkInfosForUniqueWorkLiveData(SyncScheduler.BOOK_WORK_NAME)
+            .observe(this) { infos ->
+                val info = infos?.firstOrNull() ?: return@observe
+                when (info.state) {
+                    WorkInfo.State.RUNNING, WorkInfo.State.ENQUEUED -> {
+                        observingBookResult = true
+                        progressBar.visibility = View.VISIBLE
+                        val msg = info.progress.getString(BookConversionWorker.KEY_STATUS)
+                        if (!msg.isNullOrBlank()) {
+                            statusText.text = msg
+                        }
+                    }
+                    WorkInfo.State.SUCCEEDED -> {
+                        if (!observingBookResult) return@observe
+                        observingBookResult = false
+                        progressBar.visibility = View.GONE
+                        val msg = info.outputData.getString(BookConversionWorker.KEY_STATUS)
+                        if (!msg.isNullOrBlank()) statusText.text = msg
+                        val outPath = info.outputData.getString(BookConversionWorker.KEY_EPUB_PATH)
+                        val outTitle = info.outputData.getString(BookConversionWorker.KEY_TITLE).orEmpty()
+                        if (!outPath.isNullOrBlank() && File(outPath).exists()) {
+                            latestEpubFile = File(outPath)
+                            latestArticleTitle = outTitle.ifBlank { File(outPath).nameWithoutExtension }
+                            latestActionsRow.visibility = View.VISIBLE
+                        }
+                        renderQueue()
+                        renderHistory()
+                    }
+                    WorkInfo.State.FAILED -> {
+                        if (!observingBookResult) return@observe
+                        observingBookResult = false
+                        progressBar.visibility = View.GONE
+                        val msg = info.outputData.getString(BookConversionWorker.KEY_STATUS)
+                        if (!msg.isNullOrBlank()) statusText.text = msg
+                    }
+                    else -> Unit
+                }
+            }
+
         updateModeUi()
         renderQueue()
         renderHistory()
@@ -223,7 +304,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+        if (intent?.action != Intent.ACTION_SEND) return
+
+        val streamUri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+        if (streamUri != null) {
+            handleImportedBookUri(streamUri)
+            return
+        }
+
+        if (intent.type == "text/plain") {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
             val url = extractUrl(sharedText) ?: return
             urlInput.setText(url)
@@ -232,6 +321,139 @@ class MainActivity : AppCompatActivity() {
             } else {
                 processArticleUrl(url)
             }
+        }
+    }
+
+    private fun handleImportedBookUri(uri: Uri) {
+        progressBar.visibility = View.VISIBLE
+        statusText.text = "Preparing imported book file..."
+
+        lifecycleScope.launch {
+            try {
+                val (copiedFile, displayName, ext) = withContext(Dispatchers.IO) {
+                    val name = resolveDisplayName(uri)
+                    val detectedExt = resolveExtension(uri, name)
+                    val importDir = File(filesDir, "imports").apply { mkdirs() }
+                    val dest = File(importDir, "${UUID.randomUUID().toString().take(8)}.$detectedExt")
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(dest).use { out ->
+                            input.copyTo(out)
+                        }
+                    } ?: throw IOException("Could not read selected file.")
+                    Triple(dest, name, detectedExt)
+                }
+
+                progressBar.visibility = View.GONE
+                if (ext == "pdf") {
+                    promptPdfConversionOptions(copiedFile, displayName)
+                } else {
+                    startBookConversion(copiedFile, displayName, ext, PdfBookProcessor.MODE_AUTO)
+                }
+            } catch (e: Exception) {
+                progressBar.visibility = View.GONE
+                statusText.text = "Import failed: ${e.message ?: "Unable to read file."}"
+            }
+        }
+    }
+
+    private fun promptPdfConversionOptions(pdfFile: File, displayName: String) {
+        val ocr = OcrSettings.load(this)
+        val visionLabel = if (ocr.isVisionConfigured()) {
+            "Gemini Vision OCR -> RTL EPUB (${ocr.geminiModel})"
+        } else {
+            "Gemini Vision OCR -> RTL EPUB (requires free API key)"
+        }
+        val options = arrayOf(
+            "Auto (Text Extract or OCR -> RTL EPUB)",
+            "Offline OCR (Tesseract ${ocr.langDisplayName()} -> EPUB)",
+            visionLabel,
+            "Send Raw PDF to Kindle (Auto-Email)"
+        )
+
+        var chosen = false
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Import PDF: $displayName")
+            .setItems(options) { _, which ->
+                chosen = true
+                when (which) {
+                    0 -> startBookConversion(pdfFile, displayName, "pdf", PdfBookProcessor.MODE_AUTO)
+                    1 -> startBookConversion(pdfFile, displayName, "pdf", PdfBookProcessor.MODE_OFFLINE_OCR)
+                    2 -> {
+                        if (!ocr.isVisionConfigured()) {
+                            pdfFile.delete()
+                            MaterialAlertDialogBuilder(this)
+                                .setTitle("Gemini API Key Needed")
+                                .setMessage("Add your free Gemini API key in PDF & Book OCR settings to use Vision OCR, or choose Offline Tesseract OCR instead.")
+                                .setNegativeButton("Cancel", null)
+                                .setPositiveButton("Open OCR Settings") { _, _ ->
+                                    startActivity(
+                                        Intent(this, AccountSettingsActivity::class.java)
+                                            .putExtra(AccountSettingsActivity.EXTRA_FOCUS_OCR, true)
+                                    )
+                                }
+                                .show()
+                        } else {
+                            startBookConversion(pdfFile, displayName, "pdf", PdfBookProcessor.MODE_VISION_OCR)
+                        }
+                    }
+                    3 -> startBookConversion(pdfFile, displayName, "pdf", BookConversionWorker.MODE_RAW_PDF)
+                }
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                if (!chosen) pdfFile.delete()
+            }
+            .setOnCancelListener {
+                if (!chosen) pdfFile.delete()
+            }
+            .show()
+    }
+
+    private fun startBookConversion(
+        copiedFile: File,
+        displayName: String,
+        ext: String,
+        pdfMode: String
+    ) {
+        observingBookResult = true
+        progressBar.visibility = View.VISIBLE
+        latestActionsRow.visibility = View.GONE
+        statusText.text = "Starting conversion for \"$displayName\" in background..."
+        SyncScheduler.enqueueBookConversion(
+            context = this,
+            filePath = copiedFile.absolutePath,
+            displayName = displayName,
+            ext = ext,
+            pdfMode = pdfMode
+        )
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    val name = cursor.getString(idx)
+                    if (!name.isNullOrBlank()) return name
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "book" } ?: "book"
+    }
+
+    private fun resolveExtension(uri: Uri, displayName: String): String {
+        val fromName = displayName.substringAfterLast('.', "").lowercase()
+        if (fromName in setOf("pdf", "epub", "docx", "txt", "md", "html", "htm")) {
+            return fromName
+        }
+        val mime = contentResolver.getType(uri).orEmpty().lowercase()
+        return when {
+            mime == "application/pdf" -> "pdf"
+            mime == "application/epub+zip" -> "epub"
+            mime.contains("wordprocessingml") -> "docx"
+            mime == "text/html" -> "html"
+            mime == "text/markdown" -> "md"
+            mime == "text/plain" -> "txt"
+            else -> MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)?.lowercase() ?: "txt"
         }
     }
 
@@ -366,7 +588,7 @@ class MainActivity : AppCompatActivity() {
     private fun resendHistoryEntry(entry: HistoryEntry) {
         val epubFile = File(entry.epubPath)
         if (!epubFile.exists()) {
-            if (entry.sourceUrl.isNotBlank()) {
+            if (entry.sourceUrl.startsWith("http")) {
                 Toast.makeText(this, "Cached EPUB missing; re-fetching article...", Toast.LENGTH_SHORT).show()
                 urlInput.setText(entry.sourceUrl)
                 processArticleUrl(entry.sourceUrl)
@@ -650,7 +872,8 @@ class MainActivity : AppCompatActivity() {
             headerRow.addView(deleteBtn)
 
             val subtitleView = TextView(this).apply {
-                text = "By ${entry.author} • ${entry.readingStatsLabel()}"
+                val statsPart = if (entry.wordCount > 0) " • ${entry.readingStatsLabel()}" else ""
+                text = "By ${entry.author}$statsPart"
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
                 textSize = 13f
                 maxLines = 2
@@ -763,6 +986,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         sidebarFormattingSummary.text = ReaderSettings.load(this).summaryLabel()
+
+        val ocr = OcrSettings.load(this)
+        sidebarOcrSummary.text = if (ocr.useVisionOcr()) {
+            "Gemini Vision OCR (${ocr.geminiModel}) + Offline fallback"
+        } else {
+            "Offline Tesseract (${ocr.langDisplayName()})"
+        }
 
         val count = CollectionStore.getCollections(this).size
         val hours = CollectionStore.getIntervalHours(this)

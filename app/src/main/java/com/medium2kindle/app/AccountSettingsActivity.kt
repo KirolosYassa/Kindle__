@@ -21,6 +21,7 @@ class AccountSettingsActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_FOCUS_FORMATTING = "focus_formatting"
+        const val EXTRA_FOCUS_OCR = "focus_ocr"
     }
 
     private lateinit var accountScrollView: ScrollView
@@ -41,6 +42,7 @@ class AccountSettingsActivity : AppCompatActivity() {
     private lateinit var alignToggleGroup: MaterialButtonToggleGroup
     private lateinit var includeImagesSwitch: MaterialSwitch
 
+    private lateinit var ocrSettingsCard: View
     private lateinit var ocrLangToggleGroup: MaterialButtonToggleGroup
     private lateinit var visionOcrSwitch: MaterialSwitch
     private lateinit var savedOcrSummary: TextView
@@ -77,6 +79,7 @@ class AccountSettingsActivity : AppCompatActivity() {
         alignToggleGroup = findViewById(R.id.alignToggleGroup)
         includeImagesSwitch = findViewById(R.id.includeImagesSwitch)
 
+        ocrSettingsCard = findViewById(R.id.ocrSettingsCard)
         ocrLangToggleGroup = findViewById(R.id.ocrLangToggleGroup)
         visionOcrSwitch = findViewById(R.id.visionOcrSwitch)
         savedOcrSummary = findViewById(R.id.savedOcrSummary)
@@ -161,6 +164,10 @@ class AccountSettingsActivity : AppCompatActivity() {
         if (intent.getBooleanExtra(EXTRA_FOCUS_FORMATTING, false)) {
             accountScrollView.post {
                 accountScrollView.smoothScrollTo(0, readerFormattingCard.top)
+            }
+        } else if (intent.getBooleanExtra(EXTRA_FOCUS_OCR, false)) {
+            accountScrollView.post {
+                accountScrollView.smoothScrollTo(0, ocrSettingsCard.top)
             }
         }
     }
