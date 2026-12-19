@@ -38,6 +38,21 @@ object EpubBuilder {
         val escUrl = escapeXml(article.sourceUrl)
 
         val (xhtmlBody, embeddedImages) = embedRemoteImages(sanitizeToXhtml(article.htmlBody))
+        val coverBytes = article.coverUrl
+            .takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            ?.let { downloadAsKindleJpeg(it) }
+            ?: embeddedImages.firstOrNull()?.bytes
+
+        val coverMeta = if (coverBytes != null) {
+            """<meta name="cover" content="cover-image"/>"""
+        } else {
+            ""
+        }
+        val coverManifestItem = if (coverBytes != null) {
+            """<item id="cover-image" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>"""
+        } else {
+            ""
+        }
         val imageManifestItems = embeddedImages.joinToString("\n") { img ->
             """<item id="${img.id}" href="${img.href}" media-type="image/jpeg"/>"""
         }
@@ -203,12 +218,14 @@ object EpubBuilder {
                     <dc:title>$escTitle</dc:title>
                     <dc:creator>$escAuthor</dc:creator>
                     <dc:language>en</dc:language>
+                    $coverMeta
                   </metadata>
                   <manifest>
                     <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
                     <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
                     <item id="css" href="style.css" media-type="text/css"/>
                     <item id="article" href="article.xhtml" media-type="application/xhtml+xml"/>
+                    $coverManifestItem
                     $imageManifestItems
                   </manifest>
                   <spine toc="ncx">
@@ -218,7 +235,12 @@ object EpubBuilder {
                 """.trimIndent()
             )
 
-            // 8. OEBPS/images/*
+            // 8. OEBPS/cover.jpg & OEBPS/images/*
+            if (coverBytes != null) {
+                zip.putNextEntry(ZipEntry("OEBPS/cover.jpg"))
+                zip.write(coverBytes)
+                zip.closeEntry()
+            }
             embeddedImages.forEach { img ->
                 zip.putNextEntry(ZipEntry("OEBPS/${img.href}"))
                 zip.write(img.bytes)

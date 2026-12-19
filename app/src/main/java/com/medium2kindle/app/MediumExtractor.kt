@@ -16,7 +16,8 @@ data class ExtractedArticle(
     val title: String,
     val author: String,
     val htmlBody: String,
-    val sourceUrl: String
+    val sourceUrl: String,
+    val coverUrl: String = ""
 )
 
 object MediumExtractor {
@@ -81,6 +82,7 @@ object MediumExtractor {
         val title = obj.optString("title").ifBlank { "Medium Article" }
         val author = obj.optString("author").ifBlank { "Medium Author" }
         val html = obj.optString("html")
+        val coverUrl = obj.optString("coverUrl")
         if (html.isBlank()) {
             throw IllegalStateException("Article body was empty. Try signing in to Medium in the app.")
         }
@@ -88,7 +90,8 @@ object MediumExtractor {
             title = title,
             author = author,
             htmlBody = html,
-            sourceUrl = sourceUrl
+            sourceUrl = sourceUrl,
+            coverUrl = coverUrl
         )
     }
 
@@ -116,6 +119,10 @@ object MediumExtractor {
             var h1 = document.querySelector('article h1') || document.querySelector('h1');
             var title = (h1 ? h1.textContent.trim() : '') || ldTitle || getMeta('meta[property="og:title"]') || document.title || 'Medium Article';
             var author = ldAuthor || getMeta('meta[name="author"]') || (document.querySelector('a[rel="author"]') ? document.querySelector('a[rel="author"]').textContent.trim() : '') || 'Medium Author';
+            var coverUrl = getMeta('meta[property="og:image"]') || getMeta('meta[name="twitter:image"]') || '';
+            if (coverUrl.indexOf('miro.medium.com') !== -1 && coverUrl.indexOf('/format:webp/') !== -1) {
+                coverUrl = coverUrl.replace('/format:webp/', '/');
+            }
 
             var root = document.querySelector('article') || document.querySelector('main') || document.body;
             var clone = root.cloneNode(true);
@@ -165,6 +172,7 @@ object MediumExtractor {
             return JSON.stringify({
                 title: title,
                 author: author,
+                coverUrl: coverUrl,
                 html: xhtml
             });
         })();
