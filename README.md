@@ -2,7 +2,7 @@
 
 Android app (`com.medium2kindle.app`) that converts Medium articles and watched Medium Lists/Collections into Kindle-ready `.epub` books with embedded images, composite covers, and automatic Kindle delivery.
 
-## Implemented Features (`v1.1.2+`)
+## Implemented Features
 * **Share-Sheet & Direct URL Conversion:** Share any Medium article from the Medium app or browser directly to **Medium2Kindle**, or paste a URL on the home screen.
 * **Full-Article WebView Extraction (`MediumExtractor.kt`):** Uses an in-app `WebView` with persistent cookies and lazy-load scrolling to extract the full article body, real title, author name, and cover thumbnail—even for member-only stories once signed in.
 * **Kindle-Ready EPUB Packaging (`EpubBuilder.kt`):**
