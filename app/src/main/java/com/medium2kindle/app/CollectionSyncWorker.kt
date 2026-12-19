@@ -75,6 +75,20 @@ class CollectionSyncWorker(
                         val epub = EpubBuilder.build(applicationContext, prefixedArticle)
                         KindleSender.sendViaSmtp(epub, prefixedArticle, config)
                         CollectionStore.markUrlSent(applicationContext, articleUrl)
+                        HistoryStore.record(
+                            applicationContext,
+                            HistoryEntry(
+                                title = prefixedArticle.title,
+                                author = prefixedArticle.author,
+                                sourceUrl = articleUrl,
+                                collectionPrefix = effectiveName,
+                                wordCount = prefixedArticle.effectiveWordCount(),
+                                readingTimeMinutes = prefixedArticle.effectiveReadingMinutes(),
+                                status = HistoryStore.STATUS_SENT_EMAIL,
+                                statusDetail = "Auto-synced to ${config.kindleEmail}",
+                                epubPath = epub.absolutePath
+                            )
+                        )
                         sentSet.add(CollectionStore.normalizeArticleUrl(articleUrl))
                         sentCount++
                     } catch (e: Exception) {
