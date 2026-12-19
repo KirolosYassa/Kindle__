@@ -33,27 +33,45 @@ object EpubBuilder {
         val bytes: ByteArray
     )
 
-    suspend fun build(context: Context, article: ExtractedArticle): File = withContext(Dispatchers.IO) {
-        val dir = File(context.cacheDir, "epubs").apply { mkdirs() }
+    suspend fun build(
+        context: Context,
+        article: ExtractedArticle,
+        settings: ReaderSettings = ReaderSettings.load(context)
+    ): File = withContext(Dispatchers.IO) {
+        val baseDir = File(context.filesDir, "epubs").apply { mkdirs() }
+        val entryFolder = File(baseDir, UUID.randomUUID().toString().take(8)).apply { mkdirs() }
         val safeName = article.title
             .replace(Regex("[^a-zA-Z0-9._-]+"), "_")
             .trim('_')
             .take(60)
-            .ifBlank { "medium_article" }
-        val outFile = File(dir, "$safeName.epub")
+            .ifBlank { "article" }
+        val outFile = File(entryFolder, "$safeName.epub")
         val bookId = "urn:uuid:${UUID.randomUUID()}"
 
+        val readingStats = article.formattedReadingStats()
         val escTitle = escapeXml(article.title)
         val escAuthor = escapeXml(article.author)
+        val escStats = escapeXml(readingStats)
         val escUrl = escapeXml(article.sourceUrl)
 
-        val (xhtmlBody, embeddedImages) = embedRemoteImages(sanitizeToXhtml(article.htmlBody))
+        val sanitizedBody = sanitizeToXhtml(article.htmlBody)
+        val (xhtmlBody, embeddedImages) = if (settings.includeBodyImages) {
+            embedRemoteImages(sanitizedBody)
+        } else {
+            stripBodyImages(sanitizedBody) to emptyList()
+        }
+
         val rawCoverBytes = article.coverUrl
             .takeIf { it.startsWith("http://") || it.startsWith("https://") }
             ?.let { downloadAsKindleJpeg(it) }
             ?: embeddedImages.firstOrNull()?.bytes
 
-        val coverBytes = renderCompositeCover(rawCoverBytes, article.title, article.author)
+        val coverBytes = renderCompositeCover(
+            thumbnailBytes = rawCoverBytes,
+            title = article.title,
+            author = article.author,
+            readingStats = readingStats
+        )
 
         val coverMeta = """<meta name="cover" content="cover-image"/>"""
         val coverManifestItem = """<item id="cover-image" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>"""
@@ -88,55 +106,11 @@ object EpubBuilder {
                 """.trimIndent()
             )
 
-            // 3. OEBPS/style.css
+            // 3. OEBPS/style.css (driven by ReaderSettings)
             writeTextEntry(
                 zip,
                 "OEBPS/style.css",
-                """
-                body {
-                  font-family: Georgia, serif;
-                  line-height: 1.55;
-                  margin: 1.2em;
-                  color: #111;
-                }
-                h1, h2, h3, h4 {
-                  font-family: sans-serif;
-                  line-height: 1.25;
-                  margin-top: 1.2em;
-                  margin-bottom: 0.4em;
-                }
-                .meta {
-                  font-family: sans-serif;
-                  font-size: 0.9em;
-                  color: #555;
-                  margin-bottom: 1.5em;
-                  border-bottom: 1px solid #ddd;
-                  padding-bottom: 0.8em;
-                }
-                blockquote {
-                  border-left: 3px solid #888;
-                  margin: 1em 0;
-                  padding-left: 1em;
-                  font-style: italic;
-                }
-                pre, code {
-                  font-family: monospace;
-                  font-size: 0.88em;
-                  background: #f4f4f4;
-                  padding: 0.15em 0.3em;
-                }
-                pre {
-                  padding: 0.8em;
-                  white-space: pre-wrap;
-                  word-wrap: break-word;
-                }
-                img {
-                  max-width: 100%;
-                  height: auto;
-                  display: block;
-                  margin: 1em auto;
-                }
-                """.trimIndent()
+                buildCss(settings)
             )
 
             // 4. OEBPS/article.xhtml
@@ -156,6 +130,7 @@ object EpubBuilder {
                   <div class="meta">
                     <div><strong>$escTitle</strong></div>
                     <div>By $escAuthor</div>
+                    <div>$escStats</div>
                     <div>Source: $escUrl</div>
                   </div>
                   $xhtmlBody
@@ -226,6 +201,7 @@ object EpubBuilder {
                     <dc:identifier id="BookId">$bookId</dc:identifier>
                     <dc:title>$escTitle</dc:title>
                     <dc:creator>$escAuthor</dc:creator>
+                    <dc:description>$escStats</dc:description>
                     <dc:language>en</dc:language>
                     $coverMeta
                   </metadata>
@@ -262,10 +238,83 @@ object EpubBuilder {
         outFile
     }
 
+    private fun buildCss(settings: ReaderSettings): String = """
+        body {
+          font-family: ${settings.cssFontFamily()};
+          line-height: ${settings.lineHeight};
+          margin: ${settings.marginEm}em;
+          text-align: ${settings.textAlign};
+          color: #111;
+        }
+        h1, h2, h3, h4 {
+          font-family: sans-serif;
+          line-height: 1.25;
+          margin-top: 1.2em;
+          margin-bottom: 0.4em;
+          text-align: left;
+        }
+        .meta {
+          font-family: sans-serif;
+          font-size: 0.9em;
+          color: #555;
+          margin-bottom: 1.5em;
+          border-bottom: 1px solid #ddd;
+          padding-bottom: 0.8em;
+          text-align: left;
+          word-break: break-word;
+        }
+        blockquote {
+          border-left: 3px solid #888;
+          margin: 1em 0;
+          padding-left: 1em;
+          font-style: italic;
+        }
+        pre, code {
+          font-family: monospace;
+          font-size: 0.88em;
+          background: #f4f4f4;
+          padding: 0.15em 0.3em;
+          text-align: left;
+        }
+        pre {
+          padding: 0.8em;
+          white-space: pre-wrap;
+          word-wrap: break-word;
+        }
+        figure {
+          margin: 1.1em 0;
+          text-align: center;
+        }
+        figcaption {
+          font-family: sans-serif;
+          font-size: 0.85em;
+          color: #666;
+          margin-top: 0.4em;
+        }
+        table {
+          border-collapse: collapse;
+          width: 100%;
+          margin: 1em 0;
+          font-size: 0.9em;
+        }
+        th, td {
+          border: 1px solid #ccc;
+          padding: 0.4em 0.6em;
+          text-align: left;
+        }
+        img {
+          max-width: 100%;
+          height: auto;
+          display: block;
+          margin: 1em auto;
+        }
+    """.trimIndent()
+
     private fun renderCompositeCover(
         thumbnailBytes: ByteArray?,
         title: String,
-        author: String
+        author: String,
+        readingStats: String
     ): ByteArray {
         val width = 800
         val height = 1200
@@ -276,6 +325,7 @@ object EpubBuilder {
         canvas.drawColor(Color.parseColor("#181C24"))
 
         val thumb = thumbnailBytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+        val hasThumb = thumb != null
         val textTop: Float
 
         if (thumb != null) {
@@ -297,10 +347,10 @@ object EpubBuilder {
             canvas.drawBitmap(thumb, srcRect, dst, Paint(Paint.FILTER_BITMAP_FLAG))
             thumb.recycle()
 
-            // Medium green accent divider bar
+            // Green accent divider bar
             val barPaint = Paint().apply { color = Color.parseColor("#1A8917") }
             canvas.drawRect(0f, imageHeight.toFloat(), width.toFloat(), (imageHeight + 10).toFloat(), barPaint)
-            textTop = (imageHeight + 54).toFloat()
+            textTop = (imageHeight + 48).toFloat()
         } else {
             val barPaint = Paint().apply { color = Color.parseColor("#1A8917") }
             canvas.drawRect(56f, 120f, 176f, 132f, barPaint)
@@ -312,14 +362,14 @@ object EpubBuilder {
 
         val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = if (thumb != null) 46f else 56f
+            textSize = if (hasThumb) 44f else 56f
             typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
         }
         val titleLayout = StaticLayout.Builder
             .obtain(title, 0, title.length, titlePaint, textWidth)
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-            .setLineSpacing(8f, 1.0f)
-            .setMaxLines(if (thumb != null) 5 else 7)
+            .setLineSpacing(6f, 1.0f)
+            .setMaxLines(if (hasThumb) 4 else 6)
             .setEllipsize(TextUtils.TruncateAt.END)
             .build()
 
@@ -328,9 +378,21 @@ object EpubBuilder {
         titleLayout.draw(canvas)
         canvas.restore()
 
+        val statsPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#8CE989")
+            textSize = 26f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        }
+        val statsLayout = StaticLayout.Builder
+            .obtain(readingStats, 0, readingStats.length, statsPaint, textWidth)
+            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+            .setMaxLines(1)
+            .setEllipsize(TextUtils.TruncateAt.END)
+            .build()
+
         val authorPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#C2CAD8")
-            textSize = 32f
+            textSize = 30f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
         }
         val authorText = "By $author"
@@ -341,15 +403,29 @@ object EpubBuilder {
             .setEllipsize(TextUtils.TruncateAt.END)
             .build()
 
+        val statsTop = (height - 90).toFloat()
+        val authorTop = statsTop - authorLayout.height - 14f
+
         canvas.save()
-        canvas.translate(padX.toFloat(), (height - 130).toFloat())
+        canvas.translate(padX.toFloat(), authorTop)
         authorLayout.draw(canvas)
+        canvas.restore()
+
+        canvas.save()
+        canvas.translate(padX.toFloat(), statsTop)
+        statsLayout.draw(canvas)
         canvas.restore()
 
         val out = ByteArrayOutputStream()
         cover.compress(Bitmap.CompressFormat.JPEG, 88, out)
         cover.recycle()
         return out.toByteArray()
+    }
+
+    private fun stripBodyImages(xhtml: String): String {
+        return xhtml
+            .replace(Regex("<img\\b[^>]*?/?>", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("</img>", RegexOption.IGNORE_CASE), "")
     }
 
     private fun embedRemoteImages(xhtml: String): Pair<String, List<EmbeddedImage>> {
@@ -456,8 +532,11 @@ object EpubBuilder {
         .replace("'", "&apos;")
 
     private fun sanitizeToXhtml(rawHtml: String): String {
-        // XMLSerializer outputs valid XHTML; just normalize any stray entities or unclosed void tags
+        // XMLSerializer outputs valid XHTML; normalize comments, control chars, stray entities, and void tags
         return rawHtml
+            .replace(Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F]"), "")
+            .replace(Regex("<!--[\\s\\S]*?-->"), "")
+            .replace(Regex("<(script|style|iframe|noscript|svg)\\b[^>]*>[\\s\\S]*?</\\1>", RegexOption.IGNORE_CASE), "")
             .replace("&nbsp;", "&#160;")
             .replace(Regex("&(?!(?:amp|lt|gt|quot|apos|#\\d+|#x[0-9a-fA-F]+);)"), "&amp;")
             .replace(Regex("<(br|hr|img|meta|link|source|wbr)([^>/]*?)(?<!/)>", RegexOption.IGNORE_CASE), "<$1$2/>")

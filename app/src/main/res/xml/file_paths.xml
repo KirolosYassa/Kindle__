@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="epubs" path="epubs/" />
+    <files-path name="saved_epubs" path="epubs/" />
 </paths>

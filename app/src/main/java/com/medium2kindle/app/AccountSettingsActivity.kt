@@ -6,17 +6,24 @@ import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.textfield.TextInputEditText
 
 class AccountSettingsActivity : AppCompatActivity() {
 
+    companion object {
+        const val EXTRA_FOCUS_FORMATTING = "focus_formatting"
+    }
+
+    private lateinit var accountScrollView: ScrollView
     private lateinit var autoEmailSwitch: MaterialSwitch
     private lateinit var savedCredsSummary: TextView
     private lateinit var unlockEditButton: MaterialButton
@@ -26,6 +33,13 @@ class AccountSettingsActivity : AppCompatActivity() {
     private lateinit var appPasswordInput: TextInputEditText
     private lateinit var webViewContainer: View
     private lateinit var loginWebView: WebView
+
+    private lateinit var readerFormattingCard: View
+    private lateinit var fontToggleGroup: MaterialButtonToggleGroup
+    private lateinit var lineHeightToggleGroup: MaterialButtonToggleGroup
+    private lateinit var marginToggleGroup: MaterialButtonToggleGroup
+    private lateinit var alignToggleGroup: MaterialButtonToggleGroup
+    private lateinit var includeImagesSwitch: MaterialSwitch
 
     private val prefs by lazy { getSharedPreferences("m2k_prefs", MODE_PRIVATE) }
 
@@ -37,6 +51,7 @@ class AccountSettingsActivity : AppCompatActivity() {
             finish()
         }
 
+        accountScrollView = findViewById(R.id.accountScrollView)
         autoEmailSwitch = findViewById(R.id.autoEmailSwitch)
         savedCredsSummary = findViewById(R.id.savedCredsSummary)
         unlockEditButton = findViewById(R.id.unlockEditButton)
@@ -47,8 +62,16 @@ class AccountSettingsActivity : AppCompatActivity() {
         webViewContainer = findViewById(R.id.webViewContainer)
         loginWebView = findViewById(R.id.loginWebView)
 
+        readerFormattingCard = findViewById(R.id.readerFormattingCard)
+        fontToggleGroup = findViewById(R.id.fontToggleGroup)
+        lineHeightToggleGroup = findViewById(R.id.lineHeightToggleGroup)
+        marginToggleGroup = findViewById(R.id.marginToggleGroup)
+        alignToggleGroup = findViewById(R.id.alignToggleGroup)
+        includeImagesSwitch = findViewById(R.id.includeImagesSwitch)
+
         loadSettings()
         refreshSummaryAndLockState(lockFields = true)
+        setupReaderFormatting()
 
         autoEmailSwitch.setOnCheckedChangeListener { _, isChecked ->
             if (isChecked && !hasCompleteCredentials()) {
@@ -116,6 +139,73 @@ class AccountSettingsActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.closeWebViewButton).setOnClickListener {
             webViewContainer.visibility = View.GONE
             Toast.makeText(this, "Medium session saved.", Toast.LENGTH_SHORT).show()
+        }
+
+        if (intent.getBooleanExtra(EXTRA_FOCUS_FORMATTING, false)) {
+            accountScrollView.post {
+                accountScrollView.smoothScrollTo(0, readerFormattingCard.top)
+            }
+        }
+    }
+
+    private fun setupReaderFormatting() {
+        val current = ReaderSettings.load(this)
+        fontToggleGroup.check(
+            if (current.fontFamily == ReaderSettings.FONT_SANS) R.id.fontSansBtn else R.id.fontSerifBtn
+        )
+        lineHeightToggleGroup.check(
+            when (current.lineHeight) {
+                ReaderSettings.LINE_COMPACT -> R.id.lineCompactBtn
+                ReaderSettings.LINE_RELAXED -> R.id.lineRelaxedBtn
+                else -> R.id.lineNormalBtn
+            }
+        )
+        marginToggleGroup.check(
+            when (current.marginEm) {
+                ReaderSettings.MARGIN_NARROW -> R.id.marginNarrowBtn
+                ReaderSettings.MARGIN_WIDE -> R.id.marginWideBtn
+                else -> R.id.marginNormalBtn
+            }
+        )
+        alignToggleGroup.check(
+            if (current.textAlign == ReaderSettings.ALIGN_JUSTIFY) R.id.alignJustifyBtn else R.id.alignLeftBtn
+        )
+        includeImagesSwitch.isChecked = current.includeBodyImages
+
+        fontToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val font = if (checkedId == R.id.fontSansBtn) ReaderSettings.FONT_SANS else ReaderSettings.FONT_SERIF
+            ReaderSettings.save(this, ReaderSettings.load(this).copy(fontFamily = font))
+        }
+
+        lineHeightToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val lh = when (checkedId) {
+                R.id.lineCompactBtn -> ReaderSettings.LINE_COMPACT
+                R.id.lineRelaxedBtn -> ReaderSettings.LINE_RELAXED
+                else -> ReaderSettings.LINE_NORMAL
+            }
+            ReaderSettings.save(this, ReaderSettings.load(this).copy(lineHeight = lh))
+        }
+
+        marginToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val margin = when (checkedId) {
+                R.id.marginNarrowBtn -> ReaderSettings.MARGIN_NARROW
+                R.id.marginWideBtn -> ReaderSettings.MARGIN_WIDE
+                else -> ReaderSettings.MARGIN_NORMAL
+            }
+            ReaderSettings.save(this, ReaderSettings.load(this).copy(marginEm = margin))
+        }
+
+        alignToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val align = if (checkedId == R.id.alignJustifyBtn) ReaderSettings.ALIGN_JUSTIFY else ReaderSettings.ALIGN_LEFT
+            ReaderSettings.save(this, ReaderSettings.load(this).copy(textAlign = align))
+        }
+
+        includeImagesSwitch.setOnCheckedChangeListener { _, isChecked ->
+            ReaderSettings.save(this, ReaderSettings.load(this).copy(includeBodyImages = isChecked))
         }
     }
 
