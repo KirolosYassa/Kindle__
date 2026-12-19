@@ -45,7 +45,8 @@ object MediumExtractor {
 
                     override fun onPageFinished(view: WebView?, finishedUrl: String?) {
                         if (settled) return
-                        // Give Medium's client-side hydration a moment to render the full article
+                        // Scroll through the page so lazy-loaded sections render, then extract
+                        view?.evaluateJavascript("window.scrollTo(0, document.body.scrollHeight);", null)
                         mainHandler.postDelayed({
                             if (settled || !cont.isActive) return@postDelayed
                             settled = true
@@ -58,7 +59,7 @@ object MediumExtractor {
                                     cont.resumeWithException(e)
                                 }
                             }
-                        }, 1800L)
+                        }, 2800L)
                     }
                 }
 
@@ -120,26 +121,32 @@ object MediumExtractor {
             var clone = root.cloneNode(true);
 
             // Remove clutter: scripts, navs, buttons, SVGs, share/clap bars
-            clone.querySelectorAll('script, style, nav, button, svg, iframe, form, [role="toolbar"], [data-testid="audioPlayButton"], [data-testid="headerSocialShareButton"]').forEach(function(el) {
+            clone.querySelectorAll('script, style, nav, button, svg, iframe, form, input, [role="toolbar"], [data-testid="audioPlayButton"], [data-testid="headerSocialShareButton"], [data-testid="headerBookmarkButton"]').forEach(function(el) {
                 el.remove();
             });
 
-            // Clean image attributes so EPUB readers render them cleanly
-            clone.querySelectorAll('img').forEach(function(img) {
-                var src = img.getAttribute('src') || '';
-                if (!src) {
-                    img.remove();
-                    return;
-                }
-                img.removeAttribute('srcset');
-                img.removeAttribute('sizes');
-                img.removeAttribute('loading');
+            // Clean attributes so EPUB/Kindle XHTML renders cleanly
+            clone.querySelectorAll('*').forEach(function(el) {
+                var attrs = Array.from(el.attributes);
+                attrs.forEach(function(attr) {
+                    var name = attr.name.toLowerCase();
+                    if (name.startsWith('data-') || name === 'style' || name === 'class' || name === 'srcset' || name === 'sizes' || name === 'loading' || name === 'decoding' || name === 'fetchpriority') {
+                        el.removeAttribute(attr.name);
+                    }
+                });
             });
+
+            clone.querySelectorAll('img').forEach(function(img) {
+                if (!img.getAttribute('src')) img.remove();
+            });
+
+            // Serialize as valid XHTML (self-closing void tags, proper UTF-8 characters, no broken entities)
+            var xhtml = new XMLSerializer().serializeToString(clone);
 
             return JSON.stringify({
                 title: title,
                 author: author,
-                html: clone.innerHTML
+                html: xhtml
             });
         })();
     """.trimIndent()

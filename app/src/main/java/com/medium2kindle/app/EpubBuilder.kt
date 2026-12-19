@@ -218,10 +218,10 @@ object EpubBuilder {
         .replace("'", "&apos;")
 
     private fun sanitizeToXhtml(rawHtml: String): String {
-        // Ensure void HTML tags are self-closing for strict XHTML parsers & escape stray ampersands
+        // XMLSerializer outputs valid XHTML; just normalize any stray entities or unclosed void tags
         return rawHtml
+            .replace("&nbsp;", "&#160;")
             .replace(Regex("&(?!(?:amp|lt|gt|quot|apos|#\\d+|#x[0-9a-fA-F]+);)"), "&amp;")
             .replace(Regex("<(br|hr|img|meta|link|source|wbr)([^>/]*?)(?<!/)>", RegexOption.IGNORE_CASE), "<$1$2/>")
-            .replace("&nbsp;", "&#160;")
     }
 }
