@@ -27,7 +27,7 @@ object CollectionStore {
             val name = obj.optString("name").trim()
             val url = obj.optString("url").trim()
             if (url.isNotBlank()) {
-                result.add(WatchedCollection(name = name.ifBlank { "Medium List" }, url = url))
+                result.add(WatchedCollection(name = name, url = url))
             }
         }
         return result
@@ -37,6 +37,14 @@ object CollectionStore {
         val cleanUrl = url.substringBefore("?").trim()
         val list = getCollections(context).filterNot { it.url == cleanUrl }.toMutableList()
         list.add(WatchedCollection(name = name.trim().ifBlank { deriveNameFromUrl(cleanUrl) }, url = cleanUrl))
+        saveCollections(context, list)
+    }
+
+    fun renameCollection(context: Context, url: String, newName: String) {
+        val cleanUrl = url.substringBefore("?").trim()
+        val list = getCollections(context).map { col ->
+            if (col.url == cleanUrl) col.copy(name = newName.trim()) else col
+        }
         saveCollections(context, list)
     }
 
@@ -102,8 +110,12 @@ object CollectionStore {
 
     fun deriveNameFromUrl(url: String): String {
         val slug = url.substringAfter("/list/", "").substringBefore("?").trim('/')
-        if (slug.isBlank()) return "Medium List"
+        if (slug.isBlank()) return "Reading List"
+        // If Medium only gave a hex ID (e.g. 46a22dcd2b15), use a clean default instead of numbers
+        if (Regex("^[0-9a-f]{8,}$", RegexOption.IGNORE_CASE).matches(slug)) {
+            return "Reading List"
+        }
         val cleaned = slug.replace(Regex("-[0-9a-f]{8,}$"), "").replace("-", " ").trim()
-        return cleaned.replaceFirstChar { it.uppercase() }.ifBlank { "Medium List" }
+        return cleaned.replaceFirstChar { it.uppercase() }.ifBlank { "Reading List" }
     }
 }

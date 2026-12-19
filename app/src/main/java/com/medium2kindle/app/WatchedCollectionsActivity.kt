@@ -121,7 +121,7 @@ class WatchedCollectionsActivity : AppCompatActivity() {
             }
 
             val titleView = TextView(this).apply {
-                text = "[${col.name}]"
+                text = if (col.name.isNotBlank()) "[${col.name}]" else "No prefix (original title)"
                 setTextColor(ContextCompat.getColor(context, R.color.text_primary))
                 textSize = 16f
                 setTypeface(null, android.graphics.Typeface.BOLD)
@@ -131,7 +131,46 @@ class WatchedCollectionsActivity : AppCompatActivity() {
                 text = col.url
                 setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
                 textSize = 13f
-                setPadding(0, (4f * density).toInt(), 0, (8f * density).toInt())
+                setPadding(0, (4f * density).toInt(), 0, (10f * density).toInt())
+            }
+
+            val btnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+
+            val editBtn = MaterialButton(
+                this,
+                null,
+                com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                text = "Edit Prefix"
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f
+                ).apply {
+                    marginEnd = (8f * density).toInt()
+                }
+                setOnClickListener {
+                    val input = android.widget.EditText(this@WatchedCollectionsActivity).apply {
+                        setText(col.name)
+                        hint = "Leave blank for no prefix"
+                    }
+                    MaterialAlertDialogBuilder(this@WatchedCollectionsActivity)
+                        .setTitle("Edit Collection Prefix")
+                        .setMessage("Articles from this list will be prefixed as [Prefix] Title (or leave blank for no prefix):")
+                        .setView(input)
+                        .setNegativeButton("Cancel", null)
+                        .setPositiveButton("Save") { _, _ ->
+                            CollectionStore.renameCollection(
+                                this@WatchedCollectionsActivity,
+                                col.url,
+                                input.text.toString()
+                            )
+                            renderCollections()
+                        }
+                        .show()
+                }
             }
 
             val removeBtn = MaterialButton(
@@ -139,10 +178,15 @@ class WatchedCollectionsActivity : AppCompatActivity() {
                 null,
                 com.google.android.material.R.attr.materialButtonOutlinedStyle
             ).apply {
-                text = "Remove Collection"
+                text = "Remove"
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f
+                )
                 setOnClickListener {
                     MaterialAlertDialogBuilder(this@WatchedCollectionsActivity)
-                        .setTitle("Stop watching \"${col.name}\"?")
+                        .setTitle("Stop watching \"${col.name.ifBlank { "this collection" }}\"?")
                         .setNegativeButton("Cancel", null)
                         .setPositiveButton("Remove") { _, _ ->
                             CollectionStore.removeCollection(this@WatchedCollectionsActivity, col.url)
@@ -153,9 +197,11 @@ class WatchedCollectionsActivity : AppCompatActivity() {
                 }
             }
 
+            btnRow.addView(editBtn)
+            btnRow.addView(removeBtn)
             inner.addView(titleView)
             inner.addView(urlView)
-            inner.addView(removeBtn)
+            inner.addView(btnRow)
             card.addView(inner)
             collectionsContainer.addView(card)
         }

@@ -65,7 +65,9 @@
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:text="Every 4h"
+                            android:maxLines="1"
+                            android:text="4 hours"
+                            android:textSize="14sp"
                             android:textColor="@color/text_primary" />
 
                         <RadioButton
@@ -73,7 +75,9 @@
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:text="Every 8h"
+                            android:maxLines="1"
+                            android:text="8 hours"
+                            android:textSize="14sp"
                             android:textColor="@color/text_primary" />
 
                         <RadioButton
@@ -81,7 +85,9 @@
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:text="Every 12h"
+                            android:maxLines="1"
+                            android:text="12 hours"
+                            android:textSize="14sp"
                             android:textColor="@color/text_primary" />
                     </RadioGroup>
 

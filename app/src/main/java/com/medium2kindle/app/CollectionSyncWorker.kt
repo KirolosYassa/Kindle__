@@ -41,23 +41,37 @@ class CollectionSyncWorker(
         val webView = withContext(Dispatchers.Main) { WebView(applicationContext) }
         try {
             for (collection in collections) {
-                val urls = try {
+                val extractedList = try {
                     MediumExtractor.extractListArticleUrls(webView, collection.url)
                 } catch (e: Exception) {
                     lastError = e.message
-                    emptyList()
+                    ExtractedList("", emptyList())
                 }
 
-                val newUrls = urls.filter {
+                // Auto-replace ugly hex ID or generic placeholder with the real Medium List title
+                val isHexOrDefault = collection.name == "Reading List" ||
+                    collection.name == "Medium List" ||
+                    Regex("^[0-9a-f]{8,}$", RegexOption.IGNORE_CASE).matches(collection.name)
+                val effectiveName = if (isHexOrDefault && extractedList.title.isNotBlank()) {
+                    CollectionStore.renameCollection(applicationContext, collection.url, extractedList.title)
+                    extractedList.title
+                } else {
+                    collection.name
+                }
+
+                val newUrls = extractedList.urls.filter {
                     CollectionStore.normalizeArticleUrl(it) !in sentSet
                 }.take(5)
 
                 for (articleUrl in newUrls) {
                     try {
                         val extracted = MediumExtractor.extract(webView, articleUrl)
-                        val prefixedArticle = extracted.copy(
-                            title = "[${collection.name}] ${extracted.title}"
-                        )
+                        val prefixedTitle = if (effectiveName.isNotBlank()) {
+                            "[$effectiveName] ${extracted.title}"
+                        } else {
+                            extracted.title
+                        }
+                        val prefixedArticle = extracted.copy(title = prefixedTitle)
                         val epub = EpubBuilder.build(applicationContext, prefixedArticle)
                         KindleSender.sendViaSmtp(epub, prefixedArticle, config)
                         CollectionStore.markUrlSent(applicationContext, articleUrl)

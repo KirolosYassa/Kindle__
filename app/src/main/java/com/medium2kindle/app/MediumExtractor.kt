@@ -12,6 +12,11 @@ import org.json.JSONObject
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+data class ExtractedList(
+    val title: String,
+    val urls: List<String>
+)
+
 data class ExtractedArticle(
     val title: String,
     val author: String,
@@ -69,7 +74,7 @@ object MediumExtractor {
         }
 
     @SuppressLint("SetJavaScriptEnabled")
-    suspend fun extractListArticleUrls(webView: WebView, listUrl: String): List<String> =
+    suspend fun extractListArticleUrls(webView: WebView, listUrl: String): ExtractedList =
         suspendCancellableCoroutine { cont ->
             val mainHandler = Handler(Looper.getMainLooper())
             mainHandler.post {
@@ -99,8 +104,7 @@ object MediumExtractor {
                             webView.evaluateJavascript(LIST_EXTRACTION_JS) { rawJson ->
                                 if (!cont.isActive) return@evaluateJavascript
                                 try {
-                                    val urls = parseListUrls(rawJson)
-                                    cont.resume(urls)
+                                    cont.resume(parseListResult(rawJson))
                                 } catch (e: Exception) {
                                     cont.resumeWithException(e)
                                 }
@@ -113,20 +117,24 @@ object MediumExtractor {
             }
         }
 
-    private fun parseListUrls(rawJson: String?): List<String> {
-        if (rawJson.isNullOrBlank() || rawJson == "null") return emptyList()
+    private fun parseListResult(rawJson: String?): ExtractedList {
+        if (rawJson.isNullOrBlank() || rawJson == "null") return ExtractedList("", emptyList())
         val unescaped = if (rawJson.startsWith("\"") && rawJson.endsWith("\"")) {
             JSONObject("{\"v\":$rawJson}").getString("v")
         } else {
             rawJson
         }
-        val arr = org.json.JSONArray(unescaped)
+        val obj = JSONObject(unescaped)
+        val listTitle = obj.optString("listTitle").trim()
+        val arr = obj.optJSONArray("urls")
         val out = LinkedHashSet<String>()
-        for (i in 0 until arr.length()) {
-            val u = arr.optString(i).substringBefore("?").trim()
-            if (u.startsWith("http")) out.add(u)
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val u = arr.optString(i).substringBefore("?").trim()
+                if (u.startsWith("http")) out.add(u)
+            }
         }
-        return out.toList()
+        return ExtractedList(title = listTitle, urls = out.toList())
     }
 
     private fun parseJsResult(rawJson: String?, sourceUrl: String): ExtractedArticle {
@@ -241,6 +249,11 @@ object MediumExtractor {
 
     private val LIST_EXTRACTION_JS = """
         (function() {
+            var h1 = document.querySelector('h1');
+            var og = document.querySelector('meta[property="og:title"]');
+            var listTitle = (h1 ? h1.textContent.trim() : '') || (og ? (og.getAttribute('content') || '').trim() : '');
+            if (listTitle.indexOf('List:') === 0) listTitle = listTitle.substring(5).trim();
+
             var urls = [];
             var seen = {};
             var anchors = document.querySelectorAll('article a[href], main a[href]');
@@ -256,7 +269,7 @@ object MediumExtractor {
                     urls.push(clean);
                 }
             });
-            return JSON.stringify(urls);
+            return JSON.stringify({ listTitle: listTitle, urls: urls });
         })();
     """.trimIndent()
 }
