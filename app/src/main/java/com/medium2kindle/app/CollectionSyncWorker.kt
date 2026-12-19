@@ -1,0 +1,86 @@
+package com.medium2kindle.app
+
+import android.content.Context
+import android.webkit.WebView
+import androidx.work.CoroutineWorker
+import androidx.work.WorkerParameters
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+class CollectionSyncWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val prefs = applicationContext.getSharedPreferences("m2k_prefs", Context.MODE_PRIVATE)
+        val config = SmtpConfig(
+            kindleEmail = prefs.getString("kindleEmail", "").orEmpty().trim(),
+            senderEmail = prefs.getString("senderEmail", "").orEmpty().trim(),
+            appPassword = prefs.getString("appPassword", "").orEmpty().trim()
+        )
+        val autoEmail = config.isConfigured() && prefs.getBoolean("autoEmailEnabled", true)
+        if (!autoEmail) {
+            CollectionStore.setLastSyncStatus(applicationContext, "Skipped: Enable Auto-Email in Account Settings.")
+            return Result.success()
+        }
+
+        val collections = CollectionStore.getCollections(applicationContext)
+        if (collections.isEmpty()) {
+            CollectionStore.setLastSyncStatus(applicationContext, "No watched collections configured.")
+            return Result.success()
+        }
+
+        val sentSet = CollectionStore.getSentUrls(applicationContext).toMutableSet()
+        var sentCount = 0
+        var lastError: String? = null
+
+        val webView = withContext(Dispatchers.Main) { WebView(applicationContext) }
+        try {
+            for (collection in collections) {
+                val urls = try {
+                    MediumExtractor.extractListArticleUrls(webView, collection.url)
+                } catch (e: Exception) {
+                    lastError = e.message
+                    emptyList()
+                }
+
+                val newUrls = urls.filter {
+                    CollectionStore.normalizeArticleUrl(it) !in sentSet
+                }.take(5)
+
+                for (articleUrl in newUrls) {
+                    try {
+                        val extracted = MediumExtractor.extract(webView, articleUrl)
+                        val prefixedArticle = extracted.copy(
+                            title = "[${collection.name}] ${extracted.title}"
+                        )
+                        val epub = EpubBuilder.build(applicationContext, prefixedArticle)
+                        KindleSender.sendViaSmtp(epub, prefixedArticle, config)
+                        CollectionStore.markUrlSent(applicationContext, articleUrl)
+                        sentSet.add(CollectionStore.normalizeArticleUrl(articleUrl))
+                        sentCount++
+                    } catch (e: Exception) {
+                        lastError = e.message
+                    }
+                }
+            }
+        } finally {
+            withContext(Dispatchers.Main) {
+                webView.destroy()
+            }
+        }
+
+        val timestamp = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date())
+        val summary = when {
+            sentCount > 0 -> "Last sync ($timestamp): Sent $sentCount new article(s)."
+            lastError != null -> "Last sync ($timestamp): Error - $lastError"
+            else -> "Last sync ($timestamp): No new articles."
+        }
+        CollectionStore.setLastSyncStatus(applicationContext, summary)
+        return Result.success()
+    }
+}

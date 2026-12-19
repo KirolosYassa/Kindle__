@@ -68,6 +68,67 @@ object MediumExtractor {
             }
         }
 
+    @SuppressLint("SetJavaScriptEnabled")
+    suspend fun extractListArticleUrls(webView: WebView, listUrl: String): List<String> =
+        suspendCancellableCoroutine { cont ->
+            val mainHandler = Handler(Looper.getMainLooper())
+            mainHandler.post {
+                CookieManager.getInstance().setAcceptCookie(true)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
+                webView.settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    userAgentString =
+                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                }
+
+                var settled = false
+                webView.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): Boolean = false
+
+                    override fun onPageFinished(view: WebView?, finishedUrl: String?) {
+                        if (settled) return
+                        view?.evaluateJavascript("window.scrollTo(0, document.body.scrollHeight);", null)
+                        mainHandler.postDelayed({
+                            if (settled || !cont.isActive) return@postDelayed
+                            settled = true
+                            webView.evaluateJavascript(LIST_EXTRACTION_JS) { rawJson ->
+                                if (!cont.isActive) return@evaluateJavascript
+                                try {
+                                    val urls = parseListUrls(rawJson)
+                                    cont.resume(urls)
+                                } catch (e: Exception) {
+                                    cont.resumeWithException(e)
+                                }
+                            }
+                        }, 2800L)
+                    }
+                }
+
+                webView.loadUrl(listUrl)
+            }
+        }
+
+    private fun parseListUrls(rawJson: String?): List<String> {
+        if (rawJson.isNullOrBlank() || rawJson == "null") return emptyList()
+        val unescaped = if (rawJson.startsWith("\"") && rawJson.endsWith("\"")) {
+            JSONObject("{\"v\":$rawJson}").getString("v")
+        } else {
+            rawJson
+        }
+        val arr = org.json.JSONArray(unescaped)
+        val out = LinkedHashSet<String>()
+        for (i in 0 until arr.length()) {
+            val u = arr.optString(i).substringBefore("?").trim()
+            if (u.startsWith("http")) out.add(u)
+        }
+        return out.toList()
+    }
+
     private fun parseJsResult(rawJson: String?, sourceUrl: String): ExtractedArticle {
         if (rawJson.isNullOrBlank() || rawJson == "null") {
             throw IllegalStateException("Could not extract article from page.")
@@ -175,6 +236,27 @@ object MediumExtractor {
                 coverUrl: coverUrl,
                 html: xhtml
             });
+        })();
+    """.trimIndent()
+
+    private val LIST_EXTRACTION_JS = """
+        (function() {
+            var urls = [];
+            var seen = {};
+            var anchors = document.querySelectorAll('article a[href], main a[href]');
+            anchors.forEach(function(a) {
+                var href = a.href || '';
+                if (!href) return;
+                var clean = href.split('?')[0].split('#')[0];
+                if (clean.indexOf('/list/') !== -1 || clean.indexOf('/m/signin') !== -1 || clean.indexOf('/plans') !== -1) return;
+                // Medium story URLs typically end with a hex ID slug like -a1b2c3d4e5f6 or sit inside an article heading link
+                var hasHeading = !!a.querySelector('h1, h2, h3') || /-[0-9a-f]{8,16}$/i.test(clean);
+                if (hasHeading && !seen[clean]) {
+                    seen[clean] = true;
+                    urls.push(clean);
+                }
+            });
+            return JSON.stringify(urls);
         })();
     """.trimIndent()
 }
