@@ -1,7 +1,10 @@
 package com.medium2kindle.app
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.text.TextUtils
 import android.view.View
@@ -17,6 +20,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.GravityCompat
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.lifecycle.lifecycleScope
+import androidx.work.WorkManager
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
@@ -24,6 +28,8 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.textfield.TextInputEditText
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.IOException
+import javax.mail.MessagingException
 
 class MainActivity : AppCompatActivity() {
 
@@ -40,6 +46,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var latestActionsRow: View
     private lateinit var latestShareButton: MaterialButton
     private lateinit var latestSaveButton: MaterialButton
+    private lateinit var queueCard: View
+    private lateinit var queueHeaderText: TextView
+    private lateinit var queueContainer: LinearLayout
     private lateinit var clearHistoryButton: MaterialButton
     private lateinit var historyEmptyText: TextView
     private lateinit var historyContainer: LinearLayout
@@ -85,6 +94,9 @@ class MainActivity : AppCompatActivity() {
         latestActionsRow = findViewById(R.id.latestActionsRow)
         latestShareButton = findViewById(R.id.latestShareButton)
         latestSaveButton = findViewById(R.id.latestSaveButton)
+        queueCard = findViewById(R.id.queueCard)
+        queueHeaderText = findViewById(R.id.queueHeaderText)
+        queueContainer = findViewById(R.id.queueContainer)
         clearHistoryButton = findViewById(R.id.clearHistoryButton)
         historyEmptyText = findViewById(R.id.historyEmptyText)
         historyContainer = findViewById(R.id.historyContainer)
@@ -122,6 +134,36 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        findViewById<MaterialButton>(R.id.queueButton).setOnClickListener {
+            val url = extractUrl(urlInput.text?.toString().orEmpty())
+            if (url == null) {
+                statusText.text = "Please enter a valid article URL (https://...)."
+            } else if (CollectionStore.isMediumCollectionUrl(url)) {
+                promptWatchCollection(url)
+            } else {
+                enqueueArticleUrl(url)
+            }
+        }
+
+        findViewById<MaterialButton>(R.id.runQueueButton).setOnClickListener {
+            ArticleQueueStore.resetAllFailedToPending(this)
+            SyncScheduler.scheduleQueueProcessing(this)
+            renderQueue()
+            Toast.makeText(this, "Processing queue in background...", Toast.LENGTH_SHORT).show()
+        }
+
+        findViewById<MaterialButton>(R.id.clearQueueButton).setOnClickListener {
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Clear Article Queue?")
+                .setMessage("Remove all pending and failed articles from the queue?")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Clear") { _, _ ->
+                    ArticleQueueStore.clear(this)
+                    renderQueue()
+                }
+                .show()
+        }
+
         latestShareButton.setOnClickListener {
             val file = latestEpubFile
             if (file != null && file.exists()) {
@@ -152,15 +194,25 @@ class MainActivity : AppCompatActivity() {
                 .show()
         }
 
+        WorkManager.getInstance(this)
+            .getWorkInfosForUniqueWorkLiveData(SyncScheduler.QUEUE_WORK_NAME)
+            .observe(this) {
+                renderQueue()
+                renderHistory()
+            }
+
         updateModeUi()
+        renderQueue()
         renderHistory()
         SyncScheduler.reschedule(this)
+        SyncScheduler.scheduleQueueProcessing(this)
         handleIncomingIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
         updateModeUi()
+        renderQueue()
         renderHistory()
     }
 
@@ -204,17 +256,45 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun enqueueArticleUrl(url: String) {
+        val added = ArticleQueueStore.enqueue(this, QueuedArticle(url = url))
+        SyncScheduler.scheduleQueueProcessing(this)
+        urlInput.setText("")
+        renderQueue()
+        statusText.text = if (added) {
+            if (isNetworkAvailable()) {
+                "Added to Article Queue. Processing individually in the background..."
+            } else {
+                "Offline — added to Article Queue. Will convert & send automatically when connected."
+            }
+        } else {
+            "That article is already in the queue."
+        }
+    }
+
     private fun processArticleUrl(url: String) {
+        if (!isNetworkAvailable()) {
+            ArticleQueueStore.enqueue(this, QueuedArticle(url = url))
+            SyncScheduler.scheduleQueueProcessing(this)
+            renderQueue()
+            statusText.text = "You appear offline. Added to Offline Retry Queue — will convert and send automatically once back online."
+            return
+        }
+
         progressBar.visibility = View.VISIBLE
         latestActionsRow.visibility = View.GONE
         statusText.text = "Fetching full article & metadata..."
 
         lifecycleScope.launch {
+            var builtArticle: ExtractedArticle? = null
+            var builtEpub: File? = null
             try {
                 val article = MediumExtractor.extract(webView, url)
+                builtArticle = article
                 val stats = article.formattedReadingStats()
                 statusText.text = "Building EPUB: \"${article.title}\" ($stats)..."
                 val epubFile = EpubBuilder.build(this@MainActivity, article)
+                builtEpub = epubFile
 
                 latestEpubFile = epubFile
                 latestArticleTitle = article.title
@@ -259,7 +339,24 @@ class MainActivity : AppCompatActivity() {
                 }
                 renderHistory()
             } catch (e: Exception) {
-                statusText.text = "Error: ${e.message ?: "Failed to convert article."}"
+                if (isRetryableError(e)) {
+                    ArticleQueueStore.enqueue(
+                        this@MainActivity,
+                        QueuedArticle(
+                            url = url,
+                            titleHint = builtArticle?.title.orEmpty(),
+                            cachedEpubPath = builtEpub?.absolutePath.orEmpty(),
+                            cachedAuthor = builtArticle?.author.orEmpty(),
+                            cachedWordCount = builtArticle?.effectiveWordCount() ?: 0,
+                            cachedReadingMins = builtArticle?.effectiveReadingMinutes() ?: 1
+                        )
+                    )
+                    SyncScheduler.scheduleQueueProcessing(this@MainActivity)
+                    renderQueue()
+                    statusText.text = "Connection error (${e.message ?: "offline"}). Saved to Offline Retry Queue — will retry automatically when connected."
+                } else {
+                    statusText.text = "Error: ${e.message ?: "Failed to convert article."}"
+                }
             } finally {
                 progressBar.visibility = View.GONE
             }
@@ -283,6 +380,25 @@ class MainActivity : AppCompatActivity() {
         val config = currentConfig()
         val autoEmail = config.isConfigured() && prefs.getBoolean("autoEmailEnabled", true)
         if (autoEmail) {
+            if (!isNetworkAvailable()) {
+                ArticleQueueStore.enqueue(
+                    this,
+                    QueuedArticle(
+                        url = entry.sourceUrl.ifBlank { "cached://${entry.id}" },
+                        titleHint = entry.title,
+                        cachedEpubPath = epubFile.absolutePath,
+                        cachedAuthor = entry.author,
+                        cachedWordCount = entry.wordCount,
+                        cachedReadingMins = entry.readingTimeMinutes,
+                        collectionPrefix = entry.collectionPrefix
+                    )
+                )
+                SyncScheduler.scheduleQueueProcessing(this)
+                renderQueue()
+                statusText.text = "Offline — queued \"${entry.title}\" to re-send automatically when connected."
+                return
+            }
+
             progressBar.visibility = View.VISIBLE
             statusText.text = "Re-sending \"${entry.title}\" to ${config.kindleEmail}..."
             lifecycleScope.launch {
@@ -300,7 +416,25 @@ class MainActivity : AppCompatActivity() {
                     statusText.text = "Re-sent \"${entry.title}\" to your Kindle!"
                     renderHistory()
                 } catch (e: Exception) {
-                    statusText.text = "Re-send failed: ${e.message ?: "Network error"}"
+                    if (isRetryableError(e)) {
+                        ArticleQueueStore.enqueue(
+                            this@MainActivity,
+                            QueuedArticle(
+                                url = entry.sourceUrl.ifBlank { "cached://${entry.id}" },
+                                titleHint = entry.title,
+                                cachedEpubPath = epubFile.absolutePath,
+                                cachedAuthor = entry.author,
+                                cachedWordCount = entry.wordCount,
+                                cachedReadingMins = entry.readingTimeMinutes,
+                                collectionPrefix = entry.collectionPrefix
+                            )
+                        )
+                        SyncScheduler.scheduleQueueProcessing(this@MainActivity)
+                        renderQueue()
+                        statusText.text = "Delivery error — queued \"${entry.title}\" for automatic retry."
+                    } else {
+                        statusText.text = "Re-send failed: ${e.message ?: "Error"}"
+                    }
                 } finally {
                     progressBar.visibility = View.GONE
                 }
@@ -337,6 +471,111 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 Toast.makeText(this@MainActivity, "Export failed: ${e.message}", Toast.LENGTH_SHORT).show()
             }
+        }
+    }
+
+    private fun renderQueue() {
+        queueContainer.removeAllViews()
+        val items = ArticleQueueStore.getQueue(this)
+        if (items.isEmpty()) {
+            queueCard.visibility = View.GONE
+            return
+        }
+        queueCard.visibility = View.VISIBLE
+        queueHeaderText.text = "ARTICLE QUEUE (${items.size})"
+
+        val density = resources.displayMetrics.density
+        items.forEach { item ->
+            val row = MaterialCardView(this).apply {
+                radius = 12f * density
+                strokeWidth = (1f * density).toInt()
+                strokeColor = ContextCompat.getColor(context, R.color.divider_subtle)
+                setCardBackgroundColor(ContextCompat.getColor(context, R.color.paper_bg))
+                cardElevation = 0f
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = (8f * density).toInt()
+                }
+            }
+
+            val inner = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                val pad = (12f * density).toInt()
+                setPadding(pad, pad, pad, pad)
+            }
+
+            val titleView = TextView(this).apply {
+                text = item.displayTitle()
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+
+            val statusLabel = when (item.status) {
+                ArticleQueueStore.STATUS_PROCESSING -> "Processing..."
+                ArticleQueueStore.STATUS_FAILED -> "Failed (${item.retryCount}/${ArticleQueueStore.MAX_AUTO_RETRIES}): ${item.lastError.ifBlank { "Error" }}"
+                else -> if (item.cachedEpubPath.isNotBlank()) "Pending retry (EPUB cached)" else "Queued for extraction & send"
+            }
+
+            val detailView = TextView(this).apply {
+                text = statusLabel
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                textSize = 12f
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, (3f * density).toInt(), 0, (8f * density).toInt())
+            }
+
+            val btnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+
+            if (item.status == ArticleQueueStore.STATUS_FAILED) {
+                val retryBtn = MaterialButton(
+                    this,
+                    null,
+                    com.google.android.material.R.attr.materialButtonOutlinedStyle
+                ).apply {
+                    text = "Retry"
+                    textSize = 12f
+                    setTextColor(ContextCompat.getColor(context, R.color.brand_green_text))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginEnd = (6f * density).toInt()
+                    }
+                    setOnClickListener {
+                        ArticleQueueStore.resetToPending(this@MainActivity, item.id)
+                        SyncScheduler.scheduleQueueProcessing(this@MainActivity)
+                        renderQueue()
+                    }
+                }
+                btnRow.addView(retryBtn)
+            }
+
+            val removeBtn = MaterialButton(
+                this,
+                null,
+                com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                text = "Remove"
+                textSize = 12f
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    ArticleQueueStore.remove(this@MainActivity, item.id)
+                    renderQueue()
+                }
+            }
+            btnRow.addView(removeBtn)
+
+            inner.addView(titleView)
+            inner.addView(detailView)
+            inner.addView(btnRow)
+            row.addView(inner)
+            queueContainer.addView(row)
         }
     }
 
@@ -533,6 +772,16 @@ class MainActivity : AppCompatActivity() {
             "$count collection(s) • Syncing every ${hours}h"
         }
     }
+
+    private fun isNetworkAvailable(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun isRetryableError(e: Exception): Boolean =
+        e is IOException || e is MessagingException || !isNetworkAvailable()
 
     private fun extractUrl(text: String): String? {
         val match = Regex("https?://\\S+").find(text.trim())

@@ -36,6 +36,7 @@ class CollectionSyncWorker(
 
         val sentSet = CollectionStore.getSentUrls(applicationContext).toMutableSet()
         var sentCount = 0
+        var queuedCount = 0
         var lastError: String? = null
 
         val webView = withContext(Dispatchers.Main) { WebView(applicationContext) }
@@ -73,24 +74,41 @@ class CollectionSyncWorker(
                         }
                         val prefixedArticle = extracted.copy(title = prefixedTitle)
                         val epub = EpubBuilder.build(applicationContext, prefixedArticle)
-                        KindleSender.sendViaSmtp(epub, prefixedArticle, config)
-                        CollectionStore.markUrlSent(applicationContext, articleUrl)
-                        HistoryStore.record(
-                            applicationContext,
-                            HistoryEntry(
-                                title = prefixedArticle.title,
-                                author = prefixedArticle.author,
-                                sourceUrl = articleUrl,
-                                collectionPrefix = effectiveName,
-                                wordCount = prefixedArticle.effectiveWordCount(),
-                                readingTimeMinutes = prefixedArticle.effectiveReadingMinutes(),
-                                status = HistoryStore.STATUS_SENT_EMAIL,
-                                statusDetail = "Auto-synced to ${config.kindleEmail}",
-                                epubPath = epub.absolutePath
+                        try {
+                            KindleSender.sendViaSmtp(epub, prefixedArticle, config)
+                            CollectionStore.markUrlSent(applicationContext, articleUrl)
+                            HistoryStore.record(
+                                applicationContext,
+                                HistoryEntry(
+                                    title = prefixedArticle.title,
+                                    author = prefixedArticle.author,
+                                    sourceUrl = articleUrl,
+                                    collectionPrefix = effectiveName,
+                                    wordCount = prefixedArticle.effectiveWordCount(),
+                                    readingTimeMinutes = prefixedArticle.effectiveReadingMinutes(),
+                                    status = HistoryStore.STATUS_SENT_EMAIL,
+                                    statusDetail = "Auto-synced to ${config.kindleEmail}",
+                                    epubPath = epub.absolutePath
+                                )
                             )
-                        )
-                        sentSet.add(CollectionStore.normalizeArticleUrl(articleUrl))
-                        sentCount++
+                            sentSet.add(CollectionStore.normalizeArticleUrl(articleUrl))
+                            sentCount++
+                        } catch (smtpErr: Exception) {
+                            lastError = smtpErr.message
+                            ArticleQueueStore.enqueue(
+                                applicationContext,
+                                QueuedArticle(
+                                    url = articleUrl,
+                                    titleHint = prefixedArticle.title,
+                                    cachedEpubPath = epub.absolutePath,
+                                    cachedAuthor = prefixedArticle.author,
+                                    cachedWordCount = prefixedArticle.effectiveWordCount(),
+                                    cachedReadingMins = prefixedArticle.effectiveReadingMinutes(),
+                                    collectionPrefix = effectiveName
+                                )
+                            )
+                            queuedCount++
+                        }
                     } catch (e: Exception) {
                         lastError = e.message
                     }
@@ -102,9 +120,16 @@ class CollectionSyncWorker(
             }
         }
 
+        if (queuedCount > 0) {
+            SyncScheduler.scheduleQueueProcessing(applicationContext)
+        }
+
         val timestamp = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date())
         val summary = when {
+            sentCount > 0 && queuedCount > 0 ->
+                "Last sync ($timestamp): Sent $sentCount article(s), queued $queuedCount for retry."
             sentCount > 0 -> "Last sync ($timestamp): Sent $sentCount new article(s)."
+            queuedCount > 0 -> "Last sync ($timestamp): Queued $queuedCount article(s) for retry."
             lastError != null -> "Last sync ($timestamp): Error - $lastError"
             else -> "Last sync ($timestamp): No new articles."
         }
