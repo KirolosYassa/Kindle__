@@ -125,6 +125,17 @@ object MediumExtractor {
                 el.remove();
             });
 
+            // Unwrap <picture> elements so only a clean <img> remains for EPUB
+            clone.querySelectorAll('picture').forEach(function(pic) {
+                var img = pic.querySelector('img');
+                if (img && pic.parentNode) {
+                    pic.parentNode.replaceChild(img, pic);
+                } else {
+                    pic.remove();
+                }
+            });
+            clone.querySelectorAll('source').forEach(function(s) { s.remove(); });
+
             // Clean attributes so EPUB/Kindle XHTML renders cleanly
             clone.querySelectorAll('*').forEach(function(el) {
                 var attrs = Array.from(el.attributes);
@@ -137,7 +148,15 @@ object MediumExtractor {
             });
 
             clone.querySelectorAll('img').forEach(function(img) {
-                if (!img.getAttribute('src')) img.remove();
+                var src = img.getAttribute('src') || '';
+                if (!src || src.startsWith('data:')) {
+                    img.remove();
+                    return;
+                }
+                // Request non-webp / reasonable width from Medium CDN if applicable
+                if (src.indexOf('miro.medium.com') !== -1 && src.indexOf('/format:webp/') !== -1) {
+                    img.setAttribute('src', src.replace('/format:webp/', '/'));
+                }
             });
 
             // Serialize as valid XHTML (self-closing void tags, proper UTF-8 characters, no broken entities)

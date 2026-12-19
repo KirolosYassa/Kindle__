@@ -1,8 +1,15 @@
 package com.medium2kindle.app
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.UUID
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
@@ -10,7 +17,13 @@ import java.util.zip.ZipOutputStream
 
 object EpubBuilder {
 
-    fun build(context: Context, article: ExtractedArticle): File {
+    private data class EmbeddedImage(
+        val id: String,
+        val href: String,
+        val bytes: ByteArray
+    )
+
+    suspend fun build(context: Context, article: ExtractedArticle): File = withContext(Dispatchers.IO) {
         val dir = File(context.cacheDir, "epubs").apply { mkdirs() }
         val safeName = article.title
             .replace(Regex("[^a-zA-Z0-9._-]+"), "_")
@@ -23,7 +36,11 @@ object EpubBuilder {
         val escTitle = escapeXml(article.title)
         val escAuthor = escapeXml(article.author)
         val escUrl = escapeXml(article.sourceUrl)
-        val xhtmlBody = sanitizeToXhtml(article.htmlBody)
+
+        val (xhtmlBody, embeddedImages) = embedRemoteImages(sanitizeToXhtml(article.htmlBody))
+        val imageManifestItems = embeddedImages.joinToString("\n") { img ->
+            """<item id="${img.id}" href="${img.href}" media-type="image/jpeg"/>"""
+        }
 
         ZipOutputStream(FileOutputStream(outFile)).use { zip ->
             // 1. mimetype MUST be first and MUST be STORED (uncompressed)
@@ -192,6 +209,7 @@ object EpubBuilder {
                     <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
                     <item id="css" href="style.css" media-type="text/css"/>
                     <item id="article" href="article.xhtml" media-type="application/xhtml+xml"/>
+                    $imageManifestItems
                   </manifest>
                   <spine toc="ncx">
                     <itemref idref="article"/>
@@ -199,9 +217,106 @@ object EpubBuilder {
                 </package>
                 """.trimIndent()
             )
+
+            // 8. OEBPS/images/*
+            embeddedImages.forEach { img ->
+                zip.putNextEntry(ZipEntry("OEBPS/${img.href}"))
+                zip.write(img.bytes)
+                zip.closeEntry()
+            }
         }
 
-        return outFile
+        outFile
+    }
+
+    private fun embedRemoteImages(xhtml: String): Pair<String, List<EmbeddedImage>> {
+        val images = mutableListOf<EmbeddedImage>()
+        val cache = mutableMapOf<String, String>()
+        var counter = 0
+
+        val imgRegex = Regex("<img\\b([^>]*?)\\bsrc=[\"']([^\"']+)[\"']([^>]*?)/?>", RegexOption.IGNORE_CASE)
+        val rewritten = imgRegex.replace(xhtml) { match ->
+            val before = match.groupValues[1]
+            val rawUrl = match.groupValues[2].replace("&amp;", "&")
+            val after = match.groupValues[3]
+
+            if (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://")) {
+                return@replace ""
+            }
+
+            val localHref = cache[rawUrl] ?: run {
+                if (images.size >= 35) return@run null
+                val jpegBytes = downloadAsKindleJpeg(rawUrl) ?: return@run null
+                counter++
+                val id = "img_$counter"
+                val href = "images/$id.jpg"
+                images.add(EmbeddedImage(id = id, href = href, bytes = jpegBytes))
+                cache[rawUrl] = href
+                href
+            }
+
+            if (localHref == null) {
+                ""
+            } else {
+                val cleanBefore = before.trim()
+                val cleanAfter = after.trimEnd('/', ' ')
+                "<img $cleanBefore src=\"$localHref\" $cleanAfter/>"
+                    .replace(Regex("\\s+"), " ")
+                    .replace(" />", "/>")
+            }
+        }
+
+        return rewritten to images
+    }
+
+    private fun downloadAsKindleJpeg(imageUrl: String): ByteArray? {
+        return try {
+            val conn = (URL(imageUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8000
+                readTimeout = 8000
+                instanceFollowRedirects = true
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                )
+            }
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return null
+            }
+            val rawBytes = conn.inputStream.use { it.readBytes() }
+            conn.disconnect()
+            if (rawBytes.isEmpty()) return null
+
+            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return null
+            // Skip tiny 1x1 tracking pixels / micro icons
+            if (decoded.width < 16 || decoded.height < 16) {
+                decoded.recycle()
+                return null
+            }
+
+            val maxDim = 1200
+            val scaled = if (decoded.width > maxDim || decoded.height > maxDim) {
+                val ratio = minOf(maxDim.toFloat() / decoded.width, maxDim.toFloat() / decoded.height)
+                Bitmap.createScaledBitmap(
+                    decoded,
+                    (decoded.width * ratio).toInt().coerceAtLeast(1),
+                    (decoded.height * ratio).toInt().coerceAtLeast(1),
+                    true
+                ).also {
+                    if (it !== decoded) decoded.recycle()
+                }
+            } else {
+                decoded
+            }
+
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            scaled.recycle()
+            out.toByteArray()
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun writeTextEntry(zip: ZipOutputStream, name: String, content: String) {

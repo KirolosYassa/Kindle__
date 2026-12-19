@@ -123,7 +123,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             try {
                 val article = MediumExtractor.extract(webView, url)
-                statusText.text = "Building EPUB: \"${article.title}\" by ${article.author}..."
+                statusText.text = "Building EPUB & embedding images: \"${article.title}\" by ${article.author}..."
                 val epubFile = EpubBuilder.build(this@MainActivity, article)
 
                 val config = currentConfig()
