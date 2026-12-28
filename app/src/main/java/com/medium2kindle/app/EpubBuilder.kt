@@ -354,7 +354,83 @@ object EpubBuilder {
     """.trimIndent()
     }
 
-    private fun renderCompositeCover(
+    internal fun renderFullBleedBookCover(
+        rawCoverBytes: ByteArray?,
+        title: String,
+        author: String,
+        subtitleStats: String,
+        isRtl: Boolean = false
+    ): ByteArray {
+        val decoded = rawCoverBytes?.let {
+            try {
+                BitmapFactory.decodeByteArray(it, 0, it.size)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        if (decoded == null || decoded.width < 80 || decoded.height < 80) {
+            decoded?.recycle()
+            return renderCompositeCover(
+                thumbnailBytes = null,
+                title = title,
+                author = author,
+                readingStats = subtitleStats,
+                isRtl = isRtl
+            )
+        }
+
+        val width = 800
+        val height = 1200
+        val canvasBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(canvasBmp)
+        canvas.drawColor(Color.parseColor("#141820"))
+
+        val srcRatio = decoded.width.toFloat() / decoded.height.toFloat()
+        val dstRatio = width.toFloat() / height.toFloat()
+        val filterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+        if (srcRatio in 0.56f..0.78f) {
+            // Portrait book cover: edge-to-edge full bleed matching Kindle Store tiles
+            val srcRect = if (srcRatio > dstRatio) {
+                val cropW = (decoded.height * dstRatio).toInt().coerceAtLeast(1)
+                val left = ((decoded.width - cropW) / 2).coerceAtLeast(0)
+                Rect(left, 0, (left + cropW).coerceAtMost(decoded.width), decoded.height)
+            } else {
+                val cropH = (decoded.width / dstRatio).toInt().coerceAtLeast(1)
+                val top = ((decoded.height - cropH) / 2).coerceAtLeast(0)
+                Rect(0, top, decoded.width, (top + cropH).coerceAtMost(decoded.height))
+            }
+            canvas.drawBitmap(decoded, srcRect, RectF(0f, 0f, width.toFloat(), height.toFloat()), filterPaint)
+        } else {
+            // Square / unusual ratio: darkened full-bleed backdrop + uncropped centered book cover
+            val bgSrc = if (srcRatio > dstRatio) {
+                val cropW = (decoded.height * dstRatio).toInt().coerceAtLeast(1)
+                val left = ((decoded.width - cropW) / 2).coerceAtLeast(0)
+                Rect(left, 0, (left + cropW).coerceAtMost(decoded.width), decoded.height)
+            } else {
+                val cropH = (decoded.width / dstRatio).toInt().coerceAtLeast(1)
+                val top = ((decoded.height - cropH) / 2).coerceAtLeast(0)
+                Rect(0, top, decoded.width, (top + cropH).coerceAtMost(decoded.height))
+            }
+            val bgPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = 65 }
+            canvas.drawBitmap(decoded, bgSrc, RectF(0f, 0f, width.toFloat(), height.toFloat()), bgPaint)
+
+            val scale = minOf(width.toFloat() / decoded.width, height.toFloat() / decoded.height)
+            val drawW = decoded.width * scale
+            val drawH = decoded.height * scale
+            val left = (width - drawW) / 2f
+            val top = (height - drawH) / 2f
+            canvas.drawBitmap(decoded, null, RectF(left, top, left + drawW, top + drawH), filterPaint)
+        }
+
+        decoded.recycle()
+        val out = ByteArrayOutputStream()
+        canvasBmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
+        canvasBmp.recycle()
+        return out.toByteArray()
+    }
+
+    internal fun renderCompositeCover(
         thumbnailBytes: ByteArray?,
         title: String,
         author: String,
@@ -516,7 +592,7 @@ object EpubBuilder {
         return rewritten to images
     }
 
-    private fun downloadAsKindleJpeg(imageUrl: String): ByteArray? {
+    internal fun downloadAsKindleJpeg(imageUrl: String): ByteArray? {
         return try {
             val conn = (URL(imageUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 8000

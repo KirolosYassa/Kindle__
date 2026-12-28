@@ -10,6 +10,11 @@ Android app (`com.medium2kindle.app`) that converts Medium articles, watched Med
   * Uses an in-app `WebView` with persistent cookies and lazy-load scrolling to extract full articles—including member-only Medium stories once signed in.
   * Includes a Readability-inspired reader-mode fallback (scoring `<article>`, `<main>`, `<p>` density, JSON-LD, OpenGraph, and author metadata) so **Substack, Dev.to, personal blogs, and long-form web articles** convert cleanly into EPUBs.
   * Computes word count and estimated reading time (`X min read • N words`) via `ArticleTextUtils` and detects Arabic/RTL content.
+* **Ready-EPUB Official Metadata & Cover Auto-Polisher (`BookMetadataFetcher.kt`, `EpubMetadataPatcher.kt`, `BookMetadataDialog.kt`):**
+  * Import or share any ready `.epub` book (without rebuilding or altering its chapters, HTML, CSS, fonts, images, or Table of Contents).
+  * Automatically queries **Goodreads**, **Apple Books / iTunes** (including regional Arabic lookup), **Open Library**, and **Google Books** fallback for the **official Book Title, Author, and High-Resolution Official Cover** (zero API keys needed).
+  * Applies an **Official Full-Bleed `800×1200` Book Cover** matching Kindle Store tiles (automatically falling back to the **Medium2Kindle Composite Card Cover** when no cover image exists), patches EPUB 2/3 OPF + NCX metadata losslessly, and sends to Kindle in 1 tap.
+  * Includes a manual **`Edit Cover`** dialog on the Home Screen and on every **Send History** item to search editions, preview covers, edit Title/Author, and re-patch/re-send anytime.
 * **Local Book & PDF Importer with Dual Arabic/English OCR (`PdfBookProcessor.kt`, `LocalDocumentParser.kt`, `BookConversionWorker.kt`):**
   * Import or share `.pdf`, `.docx`, `.txt`, `.md`, `.html`, or `.epub` files directly on your phone (no desktop required).
   * **Smart PDF Pipeline:** Extracts embedded text directly when available (`pdfbox-android`), renders page 1 into the Kindle cover thumbnail, and runs OCR automatically on scanned PDFs in a foreground `WorkManager` job with determinate progress notifications:
@@ -62,7 +67,10 @@ Medium2Kindle/
 │       │   ├── TaskTrackerStore.kt
 │       │   ├── MediumExtractor.kt
 │       │   ├── EpubBuilder.kt
+│       │   ├── EpubMetadataPatcher.kt
 │       │   ├── EpubExporter.kt
+│       │   ├── BookMetadataFetcher.kt
+│       │   ├── BookMetadataDialog.kt
 │       │   ├── KindleSender.kt
 │       │   ├── ReaderSettings.kt
 │       │   ├── OcrSettings.kt

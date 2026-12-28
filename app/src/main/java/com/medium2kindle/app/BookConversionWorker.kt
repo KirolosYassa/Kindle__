@@ -134,23 +134,76 @@ class BookConversionWorker(
                 val historyArticle: ExtractedArticle
 
                 if (ext == "epub") {
-                    publishProgress(taskId, "Preparing EPUB \"$cleanTitle\"...", 40)
-                    val baseDir = File(applicationContext.filesDir, "epubs").apply { mkdirs() }
-                    val folder = File(baseDir, UUID.randomUUID().toString().take(8)).apply { mkdirs() }
-                    val safeName = cleanTitle
-                        .replace(Regex("[^\\p{L}\\p{N}._-]+"), "_")
-                        .trim('_')
-                        .take(60)
-                        .ifBlank { "book" }
-                    epubFile = File(folder, "$safeName.epub")
-                    inputFile.copyTo(epubFile, overwrite = true)
+                    publishProgress(taskId, "Inspecting EPUB structure & metadata...", 18)
+                    val inspected = EpubMetadataPatcher.inspectEpub(inputFile, cleanTitle)
+                    val baseTitle = listOf(inspected.title, inspected.firstHeading, cleanTitle)
+                        .firstOrNull { !BookMetadataFetcher.isGenericPlaceholderTitle(it) }
+                        ?: BookMetadataFetcher.cleanBookQuery(cleanTitle).ifBlank { cleanTitle }
+                    val authorHint = inspected.author
+                        .takeUnless { BookMetadataFetcher.isGenericPlaceholderTitle(it) }
+                        .orEmpty()
+
+                    publishProgress(taskId, "Fetching official title, author & cover...", 42)
+                    val candidates = BookMetadataFetcher.searchCandidates(baseTitle, authorHint)
+                    val best = candidates.firstOrNull { it.score > 0 } ?: candidates.firstOrNull()
+
+                    val finalTitle = best?.title?.takeIf { it.isNotBlank() }
+                        ?: BookMetadataFetcher.cleanBookQuery(baseTitle).ifBlank { cleanTitle }
+                    val finalAuthor = best?.author
+                        ?.takeUnless { BookMetadataFetcher.isGenericPlaceholderTitle(it) }
+                        ?: authorHint.ifBlank { "Unknown Author" }
+
+                    // Try downloading cover from best match, then up to 2 fallback candidates, then existing EPUB cover
+                    val coverUrlsToTry = buildList {
+                        best?.coverUrl?.takeIf { it.isNotBlank() }?.let { add(it) }
+                        candidates.asSequence()
+                            .filter { it.coverUrl.isNotBlank() && it.coverUrl != best?.coverUrl }
+                            .take(2)
+                            .forEach { add(it.coverUrl) }
+                    }
+                    var rawCover: ByteArray? = null
+                    for (url in coverUrlsToTry) {
+                        rawCover = EpubBuilder.downloadAsKindleJpeg(url)
+                        if (rawCover != null) break
+                    }
+                    if (rawCover == null) {
+                        rawCover = inspected.existingCoverBytes
+                    }
+
+                    val words = inspected.wordCount
+                    val mins = ArticleTextUtils.estimateReadingMinutes(words)
+                    val statsLabel = if (words > 0) {
+                        ArticleTextUtils.formatReadingStats(words, mins)
+                    } else {
+                        "EPUB Book"
+                    }
+                    val isRtl = inspected.isRtl || ArticleTextUtils.containsArabic(finalTitle)
+
+                    val coverBytes = EpubBuilder.renderFullBleedBookCover(
+                        rawCoverBytes = rawCover,
+                        title = finalTitle,
+                        author = finalAuthor,
+                        subtitleStats = statsLabel,
+                        isRtl = isRtl
+                    )
+
+                    publishProgress(taskId, "Applying official cover & metadata to \"$finalTitle\"...", 74)
+                    epubFile = EpubMetadataPatcher.patchEpub(
+                        context = applicationContext,
+                        sourceEpubFile = inputFile,
+                        officialTitle = finalTitle,
+                        officialAuthor = finalAuthor,
+                        coverJpegBytes = coverBytes,
+                        isRtlBook = isRtl
+                    )
                     historyArticle = ExtractedArticle(
-                        title = cleanTitle,
-                        author = "Imported EPUB",
+                        title = finalTitle,
+                        author = finalAuthor,
                         htmlBody = "",
-                        sourceUrl = "local://$displayName",
-                        wordCount = 0,
-                        readingTimeMinutes = 1
+                        sourceUrl = "epub://$displayName",
+                        wordCount = words,
+                        readingTimeMinutes = mins,
+                        isRtl = isRtl
                     )
                 } else {
                     val ocrSettings = OcrSettings.load(applicationContext)
@@ -312,6 +365,13 @@ class BookConversionWorker(
     }
 
     private fun buildCompletedSubtitle(ext: String, article: ExtractedArticle): String? {
+        if (ext == "epub") {
+            val parts = mutableListOf<String>()
+            if (article.author.isNotBlank()) parts.add(article.author)
+            parts.add("EPUB")
+            if (article.wordCount > 0) parts.add(article.formattedReadingStats())
+            return parts.joinToString(" • ")
+        }
         if (article.wordCount <= 0) return null
         val prefix = if (ext == "pdf") "PDF" else ext.uppercase()
         return "$prefix • ${article.formattedReadingStats()}"

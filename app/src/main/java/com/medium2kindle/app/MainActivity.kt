@@ -58,6 +58,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var urlInput: TextInputEditText
     private lateinit var webView: WebView
     private lateinit var latestActionsRow: View
+    private lateinit var latestEditCoverButton: MaterialButton
     private lateinit var latestShareButton: MaterialButton
     private lateinit var latestSaveButton: MaterialButton
     private lateinit var tasksCard: View
@@ -152,6 +153,7 @@ class MainActivity : AppCompatActivity() {
         urlInput = findViewById(R.id.urlInput)
         webView = findViewById(R.id.hiddenWebView)
         latestActionsRow = findViewById(R.id.latestActionsRow)
+        latestEditCoverButton = findViewById(R.id.latestEditCoverButton)
         latestShareButton = findViewById(R.id.latestShareButton)
         latestSaveButton = findViewById(R.id.latestSaveButton)
         tasksCard = findViewById(R.id.tasksCard)
@@ -234,6 +236,7 @@ class MainActivity : AppCompatActivity() {
                 arrayOf(
                     "application/pdf",
                     "application/epub+zip",
+                    "application/epub",
                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     "text/plain",
                     "text/html",
@@ -253,6 +256,21 @@ class MainActivity : AppCompatActivity() {
 
         viewAllTasksButton.setOnClickListener {
             startActivity(Intent(this, TasksActivity::class.java))
+        }
+
+        latestEditCoverButton.setOnClickListener {
+            val file = latestEpubFile
+            if (file != null && file.exists()) {
+                val matchEntry = HistoryStore.getHistory(this).firstOrNull { it.epubPath == file.absolutePath }
+                openEditBookMetadataDialog(
+                    epubFile = file,
+                    initialTitle = matchEntry?.title ?: latestArticleTitle,
+                    initialAuthor = matchEntry?.author.orEmpty(),
+                    historyId = matchEntry?.id
+                )
+            } else {
+                Toast.makeText(this, "EPUB file not found.", Toast.LENGTH_SHORT).show()
+            }
         }
 
         latestShareButton.setOnClickListener {
@@ -814,6 +832,151 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun openEditBookMetadataDialog(
+        epubFile: File,
+        initialTitle: String,
+        initialAuthor: String,
+        historyId: String?
+    ) {
+        val config = currentConfig()
+        val autoEmail = config.isConfigured() && prefs.getBoolean("autoEmailEnabled", true)
+        BookMetadataDialog.show(
+            activity = this,
+            currentTitle = initialTitle,
+            currentAuthor = initialAuthor,
+            autoEmailEnabled = autoEmail
+        ) { chosenTitle, chosenAuthor, coverUrl, sendToKindle ->
+            val task = TaskTrackerStore.createTask(
+                this,
+                ConversionTask(
+                    kind = TaskTrackerStore.KIND_BOOK,
+                    title = chosenTitle,
+                    subtitle = "$chosenAuthor • Updating cover & metadata",
+                    sourceLabel = epubFile.name,
+                    status = TaskTrackerStore.STATUS_RUNNING,
+                    stage = "Applying cover & metadata...",
+                    progress = 20
+                )
+            )
+            progressBar.visibility = View.VISIBLE
+            statusText.text = "Updating cover & metadata for \"$chosenTitle\"..."
+
+            lifecycleScope.launch {
+                try {
+                    val rawCover = if (coverUrl.isNotBlank()) {
+                        EpubBuilder.downloadAsKindleJpeg(coverUrl)
+                    } else {
+                        null
+                    }
+                    val isRtl = ArticleTextUtils.containsArabic(chosenTitle)
+                    val coverBytes = EpubBuilder.renderFullBleedBookCover(
+                        rawCoverBytes = rawCover,
+                        title = chosenTitle,
+                        author = chosenAuthor,
+                        subtitleStats = "EPUB Book",
+                        isRtl = isRtl
+                    )
+                    TaskTrackerStore.updateProgress(
+                        this@MainActivity,
+                        task.id,
+                        stage = "Patching EPUB metadata...",
+                        progress = 60
+                    )
+                    val patchedFile = EpubMetadataPatcher.patchEpub(
+                        context = this@MainActivity,
+                        sourceEpubFile = epubFile,
+                        officialTitle = chosenTitle,
+                        officialAuthor = chosenAuthor,
+                        coverJpegBytes = coverBytes,
+                        isRtlBook = isRtl
+                    )
+
+                    latestEpubFile = patchedFile
+                    latestArticleTitle = chosenTitle
+                    latestActionsRow.visibility = View.VISIBLE
+
+                    val extractedMeta = ExtractedArticle(
+                        title = chosenTitle,
+                        author = chosenAuthor,
+                        htmlBody = "",
+                        sourceUrl = "epub://${patchedFile.name}",
+                        wordCount = 0,
+                        readingTimeMinutes = 1,
+                        isRtl = isRtl
+                    )
+
+                    var finalStatus = HistoryStore.STATUS_READY_LOCAL
+                    var finalDetail = "Cover & metadata updated"
+
+                    if (sendToKindle) {
+                        if (autoEmail) {
+                            TaskTrackerStore.updateProgress(
+                                this@MainActivity,
+                                task.id,
+                                stage = "Emailing updated EPUB to ${config.kindleEmail}...",
+                                progress = 85,
+                                outputEpubPath = patchedFile.absolutePath
+                            )
+                            KindleSender.sendViaSmtp(patchedFile, extractedMeta, config)
+                            finalStatus = HistoryStore.STATUS_SENT_EMAIL
+                            finalDetail = "Sent updated EPUB to ${config.kindleEmail}"
+                            statusText.text = "Sent updated \"$chosenTitle\" to your Kindle!"
+                        } else {
+                            finalStatus = HistoryStore.STATUS_SHARED_KINDLE
+                            finalDetail = "Updated & opened in Kindle app"
+                            statusText.text = "Updated \"$chosenTitle\". Opening Kindle app..."
+                            KindleSender.shareToKindleApp(this@MainActivity, patchedFile, extractedMeta)
+                        }
+                    } else {
+                        statusText.text = "Updated cover & metadata for \"$chosenTitle\"!"
+                    }
+
+                    if (historyId != null) {
+                        HistoryStore.updateEntryMetadataAndFile(
+                            context = this@MainActivity,
+                            id = historyId,
+                            title = chosenTitle,
+                            author = chosenAuthor,
+                            newEpubPath = patchedFile.absolutePath,
+                            status = finalStatus,
+                            statusDetail = finalDetail
+                        )
+                    } else {
+                        HistoryStore.record(
+                            this@MainActivity,
+                            HistoryEntry(
+                                title = chosenTitle,
+                                author = chosenAuthor,
+                                sourceUrl = "epub://${patchedFile.name}",
+                                status = finalStatus,
+                                statusDetail = finalDetail,
+                                epubPath = patchedFile.absolutePath
+                            )
+                        )
+                    }
+
+                    TaskTrackerStore.markCompleted(
+                        this@MainActivity,
+                        task.id,
+                        stage = finalDetail,
+                        outputEpubPath = patchedFile.absolutePath,
+                        title = chosenTitle,
+                        subtitle = "$chosenAuthor • EPUB"
+                    )
+                    renderHistory()
+                } catch (e: Exception) {
+                    val err = e.message ?: "Failed to update cover & metadata."
+                    TaskTrackerStore.markFailed(this@MainActivity, task.id, err, "Failed: $err")
+                    statusText.text = "Error: $err"
+                } finally {
+                    if (TaskTrackerStore.getTasks(this@MainActivity).none { it.status == TaskTrackerStore.STATUS_RUNNING }) {
+                        progressBar.visibility = View.GONE
+                    }
+                }
+            }
+        }
+    }
+
     private fun exportEpubToDownloads(epubFile: File, title: String) {
         if (!epubFile.exists()) {
             Toast.makeText(this, "Cached EPUB missing — tap Re-send to rebuild.", Toast.LENGTH_SHORT).show()
@@ -1044,7 +1207,7 @@ class MainActivity : AppCompatActivity() {
             metaRow.addView(badgeView)
             metaRow.addView(timeView)
 
-            val actionsRow = LinearLayout(this).apply {
+            val actionsRow1 = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
 
@@ -1054,12 +1217,44 @@ class MainActivity : AppCompatActivity() {
                 com.google.android.material.R.attr.materialButtonOutlinedStyle
             ).apply {
                 text = "Re-send"
-                textSize = 12.5f
+                textSize = 12f
                 setTextColor(ContextCompat.getColor(context, R.color.brand_green_text))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = (6f * density).toInt()
                 }
                 setOnClickListener { resendHistoryEntry(entry) }
+            }
+
+            val editCoverBtn = MaterialButton(
+                this,
+                null,
+                com.google.android.material.R.attr.materialButtonOutlinedStyle
+            ).apply {
+                text = "Edit Cover"
+                textSize = 12f
+                setTextColor(ContextCompat.getColor(context, R.color.brand_green_text))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    val file = File(entry.epubPath)
+                    if (file.exists()) {
+                        openEditBookMetadataDialog(file, entry.title, entry.author, entry.id)
+                    } else {
+                        Toast.makeText(this@MainActivity, "Cached EPUB missing — tap Re-send to rebuild.", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+
+            actionsRow1.addView(resendBtn)
+            actionsRow1.addView(editCoverBtn)
+
+            val actionsRow2 = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = (2f * density).toInt()
+                }
             }
 
             val shareBtn = MaterialButton(
@@ -1068,7 +1263,7 @@ class MainActivity : AppCompatActivity() {
                 com.google.android.material.R.attr.materialButtonOutlinedStyle
             ).apply {
                 text = "Share"
-                textSize = 12.5f
+                textSize = 12f
                 setTextColor(ContextCompat.getColor(context, R.color.text_primary))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = (6f * density).toInt()
@@ -1089,7 +1284,7 @@ class MainActivity : AppCompatActivity() {
                 com.google.android.material.R.attr.materialButtonOutlinedStyle
             ).apply {
                 text = "Save"
-                textSize = 12.5f
+                textSize = 12f
                 setTextColor(ContextCompat.getColor(context, R.color.text_primary))
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 setOnClickListener {
@@ -1097,14 +1292,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            actionsRow.addView(resendBtn)
-            actionsRow.addView(shareBtn)
-            actionsRow.addView(saveBtn)
+            actionsRow2.addView(shareBtn)
+            actionsRow2.addView(saveBtn)
 
             inner.addView(headerRow)
             inner.addView(subtitleView)
             inner.addView(metaRow)
-            inner.addView(actionsRow)
+            inner.addView(actionsRow1)
+            inner.addView(actionsRow2)
             card.addView(inner)
             historyContainer.addView(card)
         }

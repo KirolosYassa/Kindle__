@@ -24,6 +24,7 @@ Model-agnostic repository guide for any AI coding agent or contributor working i
 - `TasksActivity.kt` (`res/layout/activity_tasks.xml`): Dedicated browser-style **Tasks & Download History** view with `All / Active / Done / Failed` filters, `Run Queue`, and `Clear Finished`.
 - `TaskCardRenderer.kt`: Shared view-holder renderer that creates and updates task cards in-place by `task.id` tag using Material `LinearProgressIndicator` (`R.id.tag_task_holder` in `res/values/ids.xml`).
 - `AccountSettingsActivity.kt` (`res/layout/activity_account_settings.xml`): Kindle/Gmail SMTP credentials (locked/masked by default), in-app Medium `WebView` login, **Reader Formatting**, and **PDF & Book OCR** settings (locked/masked Gemini API key).
+- `BookMetadataDialog.kt`: Material 3 search/override dialog for manually searching book catalogs, previewing covers, editing official title/author, and re-patching/re-sending an existing `.epub`.
 - `WatchedCollectionsActivity.kt` (`res/layout/activity_watched_collections.xml`): Manage watched Medium `/list/` URLs, 4h/8h/12h sync schedule, live sync progress (`TaskTrackerStore.observeTasks`), discovered per-collection article list (`Sent / Queued / Failed / Pending`), per-article `Send / Re-send`, and `Re-sync All`.
 
 ### Extraction, OCR & EPUB Pipeline
@@ -32,13 +33,15 @@ Model-agnostic repository guide for any AI coding agent or contributor working i
 - `TessDataManager.kt`: Downloads `ara.traineddata` / `eng.traineddata` (`tessdata_fast`) once into `filesDir/tesseract/tessdata/` with byte-level `ConversionProgress` updates.
 - `GeminiVisionOcr.kt`: Batch (`3` pages) REST calls to `generativelanguage.googleapis.com` with exponential backoff and `VisionOcrException`.
 - `LocalDocumentParser.kt`: Parses `.docx` (`word/document.xml` pull-parser), `.html`/`.htm`, `.txt`, and `.md` into clean XHTML.
-- `EpubBuilder.kt`: Packages EPUB 3 (`mimetype`, `container.xml`, `style.css`, `article.xhtml`, `nav.xhtml`, `toc.ncx`, `content.opf`, `cover.jpg`, `images/`), with full Arabic/RTL support and `ReaderSettings` styling.
+- `BookMetadataFetcher.kt`: Concurrent zero-key book metadata & high-res cover lookup across Goodreads AutoComplete (Arabic + English), Apple Books / iTunes (`900x900bb.jpg`), Open Library, and Google Books fallback with script-aware scoring and `/nophoto/` filtering.
+- `EpubMetadataPatcher.kt`: Lossless EPUB 2/3 metadata & cover patcher (`inspectEpub`, `patchEpub`, `patchOpfXml`) that streams all chapter XHTML/CSS/font/image entries byte-for-byte while updating OPF title/creator/cover/RTL attributes and NCX `docTitle`.
+- `EpubBuilder.kt`: Packages EPUB 3 (`mimetype`, `container.xml`, `style.css`, `article.xhtml`, `nav.xhtml`, `toc.ncx`, `content.opf`, `cover.jpg`, `images/`), with full Arabic/RTL support, `ReaderSettings` styling, and `internal` cover helpers (`renderFullBleedBookCover`, `renderCompositeCover`, `downloadAsKindleJpeg`).
 - `EpubExporter.kt`: Exports `.epub` to `Downloads/Medium2Kindle/` via `MediaStore` (API 29+) or Storage Access Framework fallback (API 24–28).
 - `KindleSender.kt`: Sends files via Gmail SMTP (`sendViaSmtp`, `sendFileViaSmtp`) or Android share intents (`shareToKindleApp`, `shareEpubChooser`) using `FileProvider`.
 
 ### Background Workers & Persistent Stores
 - `SyncScheduler.kt`: Schedules `CollectionSyncWorker` (periodic & immediate), `ArticleQueueWorker` (`NetworkType.CONNECTED`), and `BookConversionWorker`.
-- `BookConversionWorker.kt`: Foreground `CoroutineWorker` (`FOREGROUND_SERVICE_DATA_SYNC`) converting local PDFs/books to EPUB and emailing/saving; emits `TaskTrackerStore` and foreground notification progress.
+- `BookConversionWorker.kt`: Foreground `CoroutineWorker` (`FOREGROUND_SERVICE_DATA_SYNC`) polishing imported `.epub` books losslessly with official title/author/cover (`BookMetadataFetcher` + `EpubMetadataPatcher`) and converting local PDFs/books to EPUB; emits `TaskTrackerStore` and foreground notification progress.
 - `ArticleQueueWorker.kt`: Processes `ArticleQueueStore` items sequentially (`WorkManager`), updating `TaskTrackerStore` and `HistoryStore`.
 - `CollectionSyncWorker.kt`: Foreground `CoroutineWorker` (`FOREGROUND_SERVICE_DATA_SYNC`, notification channel `collection_sync_channel`) that discovers watched Medium list articles (even if Auto-Email is paused), stores them with Private/404 diagnostics, sends up to 15 unsent items directly and overflows remaining items to `ArticleQueueStore`, and keeps sync errors/warnings visible in `TaskTrackerStore`.
 - `TaskTrackerStore.kt`: Unified persistent task/download store (`SharedPreferences` + `StateFlow`) tracking `PDF`, `BOOK`, `ARTICLE`, and `COLLECTION` tasks across `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, and `CANCELLED` states; handles `cancelTask`, `retryTask`, and `reconcileWithWorkManager`.
@@ -60,7 +63,8 @@ Do **not** rename or break backward compatibility of existing keys without migra
   - `cacheDir/pdf_covers/` — temporary rendered PDF page-1 cover JPEGs
 
 ## 5. Critical Engineering Invariants & Pitfalls
-1. **EPUB `mimetype` Entry:** In `EpubBuilder.kt`, `"mimetype"` MUST be the first entry in `ZipOutputStream` and MUST use `ZipEntry.STORED` with explicit `size`, `compressedSize`, and `crc`.
+1. **EPUB `mimetype` Entry:** In both `EpubBuilder.kt` and `EpubMetadataPatcher.kt`, `"mimetype"` MUST be the first entry in `ZipOutputStream` and MUST use `ZipEntry.STORED` with explicit `size`, `compressedSize`, and `crc`.
+8. **Lossless EPUB 2/3 Cover Patching:** In `EpubMetadataPatcher.kt`, never rewrite chapter XHTML/CSS/images. Strip any existing `cover-image` token from manifest items so EPUB 3 never gets duplicate `cover-image` properties, and only emit `properties="cover-image"` when `<package>` has `version="3.x"` (always emit `<meta name="cover" content="m2k-cover-image"/>` in `<metadata>`).
 2. **Material `LinearProgressIndicator` Mode:** In `TaskCardRenderer.kt`, keep `isIndeterminate = false` (`max = 100`) and update with `setProgressCompat(value, true)`. Never toggle `isIndeterminate` on a visible `LinearProgressIndicator` (Material `BaseProgressIndicator` throws `IllegalStateException`).
 3. **ScrollView + Dynamic Lists:** `activity_main.xml` and `activity_tasks.xml` use `ScrollView` + `LinearLayout` (with view reuse by `task.id` tag in `TaskCardRenderer.kt`). Do not nest `RecyclerView` inside `ScrollView` or import `androidx.recyclerview` without adding it to `app/build.gradle.kts`.
 4. **Independent Book Work + Mutex:** `SyncScheduler.enqueueBookConversion` enqueues independent `OneTimeWorkRequest`s (NOT `ExistingWorkPolicy.APPEND_OR_REPLACE`) while `BookConversionWorker` serializes OCR execution using `conversionMutex`. This prevents cancelling one PDF from cascade-cancelling other queued PDFs in `WorkManager`.

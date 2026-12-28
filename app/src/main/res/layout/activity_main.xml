@@ -145,9 +145,9 @@
                             style="@style/Widget.Material3.Button.OutlinedButton"
                             android:layout_width="match_parent"
                             android:layout_height="46dp"
-                            android:text="Import Book / PDF (OCR &amp; RTL EPUB)"
+                            android:text="Import EPUB / PDF / Book (Auto Cover &amp; OCR)"
                             android:textColor="@color/text_primary"
-                            android:textSize="14sp"
+                            android:textSize="13.5sp"
                             app:strokeColor="@color/input_stroke"
                             app:cornerRadius="14dp" />
 
@@ -208,15 +208,28 @@
                             android:layout_marginTop="12dp">
 
                             <com.google.android.material.button.MaterialButton
+                                android:id="@+id/latestEditCoverButton"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:layout_marginEnd="6dp"
+                                android:text="Edit Cover"
+                                android:textColor="@color/brand_green_text"
+                                android:textSize="12sp"
+                                app:strokeColor="@color/brand_green"
+                                app:cornerRadius="12dp" />
+
+                            <com.google.android.material.button.MaterialButton
                                 android:id="@+id/latestShareButton"
                                 style="@style/Widget.Material3.Button.OutlinedButton"
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
                                 android:layout_weight="1"
-                                android:layout_marginEnd="8dp"
-                                android:text="Open / Share"
+                                android:layout_marginEnd="6dp"
+                                android:text="Share"
                                 android:textColor="@color/brand_green_text"
-                                android:textSize="13sp"
+                                android:textSize="12sp"
                                 app:strokeColor="@color/brand_green"
                                 app:cornerRadius="12dp" />
 
@@ -226,9 +239,9 @@
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
                                 android:layout_weight="1"
-                                android:text="Save to Downloads"
+                                android:text="Save"
                                 android:textColor="@color/brand_green_text"
-                                android:textSize="13sp"
+                                android:textSize="12sp"
                                 app:strokeColor="@color/brand_green"
                                 app:cornerRadius="12dp" />
                         </LinearLayout>

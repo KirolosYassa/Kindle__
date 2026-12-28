@@ -118,6 +118,37 @@ object HistoryStore {
     }
 
     @Synchronized
+    fun updateEntryMetadataAndFile(
+        context: Context,
+        id: String,
+        title: String,
+        author: String,
+        newEpubPath: String,
+        status: String,
+        statusDetail: String
+    ): HistoryEntry? {
+        val current = getHistory(context).toMutableList()
+        val idx = current.indexOfFirst { it.id == id }
+        if (idx == -1) return null
+        val old = current.removeAt(idx)
+        val oldPath = old.epubPath
+        val updated = old.copy(
+            title = title.trim().ifBlank { old.title },
+            author = author.trim().ifBlank { old.author },
+            epubPath = newEpubPath,
+            status = status,
+            statusDetail = statusDetail,
+            timestampMillis = System.currentTimeMillis()
+        )
+        current.add(0, updated)
+        saveHistory(context, current)
+        if (oldPath != newEpubPath) {
+            cleanupOrphanFiles(context, current, listOf(oldPath))
+        }
+        return updated
+    }
+
+    @Synchronized
     fun remove(context: Context, id: String) {
         val current = getHistory(context)
         val removed = current.filter { it.id == id }
