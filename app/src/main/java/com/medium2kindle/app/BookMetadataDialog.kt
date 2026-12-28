@@ -17,8 +17,10 @@ import androidx.lifecycle.lifecycleScope
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 object BookMetadataDialog {
 
@@ -209,7 +211,9 @@ object BookMetadataDialog {
                 previewHint.text = "Loading preview..."
                 clearCoverBtn.visibility = View.VISIBLE
                 previewJob = activity.lifecycleScope.launch {
-                    val bytes = EpubBuilder.downloadAsKindleJpeg(selectedCoverUrl)
+                    val bytes = withContext(Dispatchers.IO) {
+                        EpubBuilder.downloadAsKindleJpeg(selectedCoverUrl)
+                    }
                     if (bytes != null) {
                         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                         if (bmp != null) {

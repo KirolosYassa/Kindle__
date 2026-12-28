@@ -864,7 +864,9 @@ class MainActivity : AppCompatActivity() {
             lifecycleScope.launch {
                 try {
                     val rawCover = if (coverUrl.isNotBlank()) {
-                        EpubBuilder.downloadAsKindleJpeg(coverUrl)
+                        withContext(Dispatchers.IO) {
+                            EpubBuilder.downloadAsKindleJpeg(coverUrl)
+                        }
                     } else {
                         null
                     }

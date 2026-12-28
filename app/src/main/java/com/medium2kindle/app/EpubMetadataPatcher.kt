@@ -343,10 +343,14 @@ object EpubMetadataPatcher {
             RegexOption.IGNORE_CASE
         )
         xml = metaCoverRe.replace(xml, "")
-        xml = xml.replaceFirst(
-            Regex("</(?:[a-zA-Z0-9_]+:)?metadata>", RegexOption.IGNORE_CASE)
-        ) { match ->
-            "    <meta name=\"cover\" content=\"$COVER_ITEM_ID\"/>\n  ${match.value}"
+        var metaInserted = false
+        xml = Regex("</(?:[a-zA-Z0-9_]+:)?metadata>", RegexOption.IGNORE_CASE).replace(xml) { match ->
+            if (!metaInserted) {
+                metaInserted = true
+                "    <meta name=\"cover\" content=\"$COVER_ITEM_ID\"/>\n  ${match.value}"
+            } else {
+                match.value
+            }
         }
 
         // Strip any existing cover-image token from manifest items so EPUB 3 never has duplicate cover-image properties
@@ -374,10 +378,14 @@ object EpubMetadataPatcher {
         // Insert new cover manifest item before </manifest>
         val coverProps = if (isEpub3) " properties=\"cover-image\"" else ""
         val newItem = "    <$itemTag id=\"$COVER_ITEM_ID\" href=\"$COVER_FILE_NAME\" media-type=\"image/jpeg\"$coverProps/>\n  "
-        xml = xml.replaceFirst(
-            Regex("</(?:[a-zA-Z0-9_]+:)?manifest>", RegexOption.IGNORE_CASE)
-        ) { match ->
-            "$newItem${match.value}"
+        var manifestInserted = false
+        xml = Regex("</(?:[a-zA-Z0-9_]+:)?manifest>", RegexOption.IGNORE_CASE).replace(xml) { match ->
+            if (!manifestInserted) {
+                manifestInserted = true
+                "$newItem${match.value}"
+            } else {
+                match.value
+            }
         }
 
         return xml
