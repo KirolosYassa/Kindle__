@@ -219,9 +219,10 @@ object EpubMetadataPatcher {
                         entryName.lowercase().endsWith(".ncx") -> {
                             val rawNcx = zipIn.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { it.readText() }
                             val updatedNcx = rawNcx.replace(
-                                Regex("<docTitle\\b[^>]*>\\s*<text\\b[^>]*>[\\s\\S]*?</text>\\s*</docTitle>", RegexOption.IGNORE_CASE),
+                                Regex("<docTitle\\b[^>]*>\\s*<text\\b[^>]*>[\\s\\S]*?</text>\\s*</docTitle>", RegexOption.IGNORE_CASE)
+                            ) {
                                 "<docTitle><text>${escapeXml(cleanTitle)}</text></docTitle>"
-                            )
+                            }
                             zipOut.write(updatedNcx.toByteArray(Charsets.UTF_8))
                         }
                         oldJpegCoverZipPath != null && entryName.equals(oldJpegCoverZipPath, ignoreCase = true) -> {
@@ -285,10 +286,15 @@ object EpubMetadataPatcher {
                 }
             }
         } else {
-            xml = xml.replaceFirst(
-                Regex("<((?:[a-zA-Z0-9_]+:)?metadata\\b[^>]*>)", RegexOption.IGNORE_CASE),
-                "$1\n    <dc:title>$escTitle</dc:title>"
-            )
+            var titleInserted = false
+            xml = Regex("<((?:[a-zA-Z0-9_]+:)?metadata\\b[^>]*>)", RegexOption.IGNORE_CASE).replace(xml) { match ->
+                if (!titleInserted) {
+                    titleInserted = true
+                    "${match.value}\n    <dc:title>$escTitle</dc:title>"
+                } else {
+                    match.value
+                }
+            }
         }
 
         // Replace first <dc:creator> (remove duplicates) or insert right after <metadata...>
@@ -304,10 +310,15 @@ object EpubMetadataPatcher {
                 }
             }
         } else {
-            xml = xml.replaceFirst(
-                Regex("<((?:[a-zA-Z0-9_]+:)?metadata\\b[^>]*>)", RegexOption.IGNORE_CASE),
-                "$1\n    <dc:creator>$escAuthor</dc:creator>"
-            )
+            var creatorInserted = false
+            xml = Regex("<((?:[a-zA-Z0-9_]+:)?metadata\\b[^>]*>)", RegexOption.IGNORE_CASE).replace(xml) { match ->
+                if (!creatorInserted) {
+                    creatorInserted = true
+                    "${match.value}\n    <dc:creator>$escAuthor</dc:creator>"
+                } else {
+                    match.value
+                }
+            }
         }
 
         // Ensure Arabic language & RTL spine direction for Arabic/RTL books
@@ -330,10 +341,15 @@ object EpubMetadataPatcher {
             val spineRe = Regex("<((?:[a-zA-Z0-9_]+:)?spine\\b)([^>]*)>", RegexOption.IGNORE_CASE)
             val spineMatch = spineRe.find(xml)
             if (spineMatch != null && !spineMatch.groupValues[2].contains("page-progression-direction", ignoreCase = true)) {
-                xml = spineRe.replaceFirst(
-                    xml,
-                    "<${spineMatch.groupValues[1]}${spineMatch.groupValues[2]} page-progression-direction=\"rtl\">"
-                )
+                var spineUpdated = false
+                xml = spineRe.replace(xml) { match ->
+                    if (!spineUpdated) {
+                        spineUpdated = true
+                        "<${match.groupValues[1]}${match.groupValues[2]} page-progression-direction=\"rtl\">"
+                    } else {
+                        match.value
+                    }
+                }
             }
         }
 
