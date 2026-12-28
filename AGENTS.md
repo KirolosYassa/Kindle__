@@ -15,7 +15,7 @@ Model-agnostic repository guide for any AI coding agent or contributor working i
   - `android.nonTransitiveRClass=true` (`gradle.properties`)
 - **CI / Releases:** `.github/workflows/build-apk.yml` builds `gradle assembleDebug --no-daemon` on `ubuntu-latest` (JDK 17, Gradle 8.7), signed with `app/debug.keystore`, and publishes `v1.0.<GITHUB_RUN_NUMBER>` GitHub Releases (consumed by Obtainium).
 - **Local Verification Note:** Check whether `gradle` and `ANDROID_HOME` / Android SDK are installed before attempting local builds. If absent, validate XML well-formedness across `app/src/main` and perform careful static verification of Kotlin symbols, imports, and resource IDs.
-- **Dependencies:** Declared in `app/build.gradle.kts` (`core-ktx`, `appcompat`, `material:1.12.0`, `constraintlayout`, `drawerlayout`, `work-runtime-ktx`, `kotlinx-coroutines-android`, `android-mail`, `android-activation`, `tesseract4android-openmp`, `pdfbox-android`). Do **not** use undeclared transitive libraries (for example, `androidx.recyclerview.widget.RecyclerView` is not in `compileClasspath` unless explicitly added).
+- **Dependencies:** Declared in `app/build.gradle.kts` (`core-ktx`, `appcompat`, `material:1.12.0`, `constraintlayout`, `drawerlayout`, `work-runtime-ktx`, `lifecycle-runtime-ktx`, `kotlinx-coroutines-android`, `android-mail`, `android-activation`, `tesseract4android-openmp`, `pdfbox-android`). Do **not** use undeclared transitive libraries (for example, `androidx.recyclerview.widget.RecyclerView` is not in `compileClasspath` unless explicitly added).
 
 ## 3. Architecture & File Map (`app/src/main/java/com/medium2kindle/app/`)
 
