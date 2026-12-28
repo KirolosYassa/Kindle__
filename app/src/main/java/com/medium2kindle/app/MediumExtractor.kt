@@ -4,9 +4,11 @@ import android.annotation.SuppressLint
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -18,10 +20,20 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.ceil
 
+data class ExtractedListItem(
+    val url: String,
+    val title: String = "",
+    val author: String = ""
+)
+
 data class ExtractedList(
     val title: String,
-    val urls: List<String>
-)
+    val items: List<ExtractedListItem>,
+    val diagnosis: String = "",
+    val httpStatus: Int = 200
+) {
+    val urls: List<String> get() = items.map { it.url }
+}
 
 data class ExtractedArticle(
     val title: String,
@@ -111,24 +123,47 @@ object ArticleTextUtils {
 
 object MediumExtractor {
 
-    private const val USER_AGENT =
+    const val USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
     private const val SETTLE_DELAY_MS = 2800L
     private const val LOAD_TIMEOUT_MS = 25000L
+    private const val LIST_LOAD_TIMEOUT_MS = 35000L
+    private const val LIST_POLL_INTERVAL_MS = 1700L
+    private const val LIST_MAX_POLLS = 7
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun prepareOffscreenWebView(webView: WebView) {
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            loadsImagesAutomatically = true
+            userAgentString = USER_AGENT
+        }
+
+        try {
+            webView.onResume()
+            webView.resumeTimers()
+        } catch (_: Exception) {
+        }
+
+        if (webView.width < 360 || webView.height < 640) {
+            val wSpec = View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY)
+            val hSpec = View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY)
+            webView.measure(wSpec, hSpec)
+            webView.layout(0, 0, 1080, 1920)
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun extract(webView: WebView, url: String): ExtractedArticle =
         suspendCancellableCoroutine { cont ->
             val mainHandler = Handler(Looper.getMainLooper())
             mainHandler.post {
-                CookieManager.getInstance().setAcceptCookie(true)
-                CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
-
-                webView.settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    userAgentString = USER_AGENT
-                }
+                prepareOffscreenWebView(webView)
 
                 var settled = false
                 var extractRunnable: Runnable? = null
@@ -211,32 +246,77 @@ object MediumExtractor {
         suspendCancellableCoroutine { cont ->
             val mainHandler = Handler(Looper.getMainLooper())
             mainHandler.post {
-                CookieManager.getInstance().setAcceptCookie(true)
-                CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
-
-                webView.settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    userAgentString = USER_AGENT
-                }
+                prepareOffscreenWebView(webView)
 
                 var settled = false
-                var extractRunnable: Runnable? = null
+                var pollingStarted = false
+                var pollRunnable: Runnable? = null
                 var timeoutRunnable: Runnable? = null
+                var mainFrameHttpStatus = 200
+                var latestListTitle = ""
+                var latestDiagnosis = ""
+                var pollCount = 0
+                val accumulated = LinkedHashMap<String, ExtractedListItem>()
 
                 fun cleanup() {
-                    extractRunnable?.let { mainHandler.removeCallbacks(it) }
+                    pollRunnable?.let { mainHandler.removeCallbacks(it) }
                     timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                }
+
+                fun mergeItems(items: List<ExtractedListItem>): Int {
+                    var added = 0
+                    for (item in items) {
+                        val key = CollectionStore.canonicalStoryKey(item.url)
+                        val existing = accumulated[key]
+                        if (existing == null) {
+                            accumulated[key] = item
+                            added++
+                        } else {
+                            val existingIsShortP = existing.url.contains("/p/")
+                            val candidateIsShortP = item.url.contains("/p/")
+                            val betterUrl = when {
+                                existingIsShortP && !candidateIsShortP -> item.url
+                                else -> existing.url
+                            }
+                            val betterTitle = existing.title.ifBlank { item.title }
+                            val betterAuthor = existing.author.ifBlank { item.author }
+                            accumulated[key] = existing.copy(
+                                url = betterUrl,
+                                title = betterTitle,
+                                author = betterAuthor
+                            )
+                        }
+                    }
+                    return added
+                }
+
+                fun finishWithCurrentResult() {
+                    if (settled || !cont.isActive) return
+                    settled = true
+                    cleanup()
+                    webView.stopLoading()
+                    cont.resume(
+                        ExtractedList(
+                            title = latestListTitle,
+                            items = accumulated.values.toList(),
+                            diagnosis = if (accumulated.isEmpty()) latestDiagnosis else "",
+                            httpStatus = mainFrameHttpStatus
+                        )
+                    )
                 }
 
                 timeoutRunnable = Runnable {
                     if (settled || !cont.isActive) return@Runnable
-                    settled = true
-                    cleanup()
-                    webView.stopLoading()
-                    cont.resumeWithException(IOException("Timed out loading Medium collection."))
+                    if (accumulated.isNotEmpty() || latestDiagnosis.isNotBlank() || mainFrameHttpStatus >= 400) {
+                        finishWithCurrentResult()
+                    } else {
+                        settled = true
+                        cleanup()
+                        webView.stopLoading()
+                        cont.resumeWithException(IOException("Timed out loading Medium collection."))
+                    }
                 }
-                mainHandler.postDelayed(timeoutRunnable!!, LOAD_TIMEOUT_MS)
+                mainHandler.postDelayed(timeoutRunnable!!, LIST_LOAD_TIMEOUT_MS)
 
                 cont.invokeOnCancellation {
                     mainHandler.post {
@@ -246,11 +326,60 @@ object MediumExtractor {
                     }
                 }
 
+                fun scheduleNextPoll(delayMs: Long) {
+                    pollRunnable?.let { mainHandler.removeCallbacks(it) }
+                    pollRunnable = Runnable {
+                        if (settled || !cont.isActive) return@Runnable
+                        pollCount++
+                        webView.evaluateJavascript(LIST_EXTRACTION_JS) { rawJson ->
+                            if (settled || !cont.isActive) return@evaluateJavascript
+                            val parsed = try {
+                                parseListResult(rawJson, mainFrameHttpStatus)
+                            } catch (_: Exception) {
+                                ExtractedList("", emptyList(), httpStatus = mainFrameHttpStatus)
+                            }
+                            if (parsed.title.isNotBlank()) latestListTitle = parsed.title
+                            if (parsed.diagnosis.isNotBlank()) latestDiagnosis = parsed.diagnosis
+                            val addedInThisTick = mergeItems(parsed.items)
+
+                            val terminalEmptyDiagnosis = latestDiagnosis in setOf(
+                                "PRIVATE_OR_NOT_FOUND",
+                                "PRIVATE_LIST",
+                                "SIGNIN_REQUIRED",
+                                "EMPTY_LIST"
+                            )
+                            val shouldStopStabilized =
+                                pollCount >= 2 && accumulated.isNotEmpty() && addedInThisTick == 0
+                            val shouldStopEmpty =
+                                pollCount >= 3 && accumulated.isEmpty() && (mainFrameHttpStatus == 404 || terminalEmptyDiagnosis)
+                            val reachedMax = pollCount >= LIST_MAX_POLLS
+
+                            if (shouldStopStabilized || shouldStopEmpty || reachedMax) {
+                                finishWithCurrentResult()
+                            } else {
+                                webView.evaluateJavascript("window.scrollBy(0, 1500);", null)
+                                scheduleNextPoll(LIST_POLL_INTERVAL_MS)
+                            }
+                        }
+                    }
+                    mainHandler.postDelayed(pollRunnable!!, delayMs)
+                }
+
                 webView.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
                         request: WebResourceRequest?
                     ): Boolean = false
+
+                    override fun onReceivedHttpError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        errorResponse: WebResourceResponse?
+                    ) {
+                        if (request?.isForMainFrame == true && errorResponse != null) {
+                            mainFrameHttpStatus = errorResponse.statusCode
+                        }
+                    }
 
                     override fun onReceivedError(
                         view: WebView?,
@@ -259,31 +388,24 @@ object MediumExtractor {
                     ) {
                         if (settled || !cont.isActive) return
                         if (request?.isForMainFrame == true) {
-                            settled = true
-                            cleanup()
-                            val msg = error?.description?.toString()?.ifBlank { "Network error" } ?: "Network error"
-                            cont.resumeWithException(IOException("Failed to load collection: $msg"))
+                            if (accumulated.isNotEmpty()) {
+                                finishWithCurrentResult()
+                            } else {
+                                settled = true
+                                cleanup()
+                                val msg = error?.description?.toString()?.ifBlank { "Network error" } ?: "Network error"
+                                cont.resumeWithException(IOException("Failed to load collection: $msg"))
+                            }
                         }
                     }
 
                     override fun onPageFinished(view: WebView?, finishedUrl: String?) {
                         if (settled || !cont.isActive) return
-                        view?.evaluateJavascript("window.scrollTo(0, document.body.scrollHeight);", null)
-                        extractRunnable?.let { mainHandler.removeCallbacks(it) }
-                        extractRunnable = Runnable {
-                            if (settled || !cont.isActive) return@Runnable
-                            settled = true
-                            cleanup()
-                            webView.evaluateJavascript(LIST_EXTRACTION_JS) { rawJson ->
-                                if (!cont.isActive) return@evaluateJavascript
-                                try {
-                                    cont.resume(parseListResult(rawJson))
-                                } catch (e: Exception) {
-                                    cont.resumeWithException(e)
-                                }
-                            }
+                        if (finishedUrl == "about:blank") return
+                        if (!pollingStarted) {
+                            pollingStarted = true
+                            scheduleNextPoll(1400L)
                         }
-                        mainHandler.postDelayed(extractRunnable!!, SETTLE_DELAY_MS)
                     }
                 }
 
@@ -291,8 +413,10 @@ object MediumExtractor {
             }
         }
 
-    private fun parseListResult(rawJson: String?): ExtractedList {
-        if (rawJson.isNullOrBlank() || rawJson == "null") return ExtractedList("", emptyList())
+    private fun parseListResult(rawJson: String?, httpStatus: Int): ExtractedList {
+        if (rawJson.isNullOrBlank() || rawJson == "null") {
+            return ExtractedList("", emptyList(), httpStatus = httpStatus)
+        }
         val unescaped = if (rawJson.startsWith("\"") && rawJson.endsWith("\"")) {
             JSONObject("{\"v\":$rawJson}").getString("v")
         } else {
@@ -300,15 +424,36 @@ object MediumExtractor {
         }
         val obj = JSONObject(unescaped)
         val listTitle = obj.optString("listTitle").trim()
-        val arr = obj.optJSONArray("urls")
-        val out = LinkedHashSet<String>()
+        val diagnosis = obj.optString("diagnosis").trim()
+        val arr = obj.optJSONArray("items")
+        val byKey = LinkedHashMap<String, ExtractedListItem>()
         if (arr != null) {
             for (i in 0 until arr.length()) {
-                val u = arr.optString(i).substringBefore("?").trim()
-                if (u.startsWith("http")) out.add(u)
+                val entry = arr.optJSONObject(i) ?: continue
+                val u = entry.optString("url").substringBefore("?").substringBefore("#").trim().trimEnd('/')
+                if (!u.startsWith("http")) continue
+                val title = entry.optString("title").trim()
+                val author = entry.optString("author").trim()
+                val key = CollectionStore.canonicalStoryKey(u)
+                val existing = byKey[key]
+                if (existing == null) {
+                    byKey[key] = ExtractedListItem(url = u, title = title, author = author)
+                } else {
+                    val betterUrl = if (existing.url.contains("/p/") && !u.contains("/p/")) u else existing.url
+                    byKey[key] = existing.copy(
+                        url = betterUrl,
+                        title = existing.title.ifBlank { title },
+                        author = existing.author.ifBlank { author }
+                    )
+                }
             }
         }
-        return ExtractedList(title = listTitle, urls = out.toList())
+        return ExtractedList(
+            title = listTitle,
+            items = byKey.values.toList(),
+            diagnosis = diagnosis,
+            httpStatus = httpStatus
+        )
     }
 
     private fun parseJsResult(rawJson: String?, sourceUrl: String): ExtractedArticle {
@@ -716,25 +861,232 @@ object MediumExtractor {
         (function() {
             var h1 = document.querySelector('h1');
             var og = document.querySelector('meta[property="og:title"]');
-            var listTitle = (h1 ? h1.textContent.trim() : '') || (og ? (og.getAttribute('content') || '').trim() : '');
+            var listTitle = (h1 ? (h1.textContent || '').trim() : '') || (og ? (og.getAttribute('content') || '').trim() : '');
             if (listTitle.indexOf('List:') === 0) listTitle = listTitle.substring(5).trim();
+            if (/^out of nothing, something/i.test(listTitle) || /^page not found/i.test(listTitle)) {
+                listTitle = '';
+            }
 
-            var urls = [];
+            var items = [];
             var seen = {};
-            var anchors = document.querySelectorAll('article a[href], main a[href]');
-            anchors.forEach(function(a) {
-                var href = a.href || '';
-                if (!href) return;
-                var clean = href.split('?')[0].split('#')[0];
-                if (clean.indexOf('/list/') !== -1 || clean.indexOf('/m/signin') !== -1 || clean.indexOf('/plans') !== -1) return;
-                // Medium story URLs typically end with a hex ID slug like -a1b2c3d4e5f6 or sit inside an article heading link
-                var hasHeading = !!a.querySelector('h1, h2, h3') || /-[0-9a-f]{8,16}$/i.test(clean);
-                if (hasHeading && !seen[clean]) {
-                    seen[clean] = true;
-                    urls.push(clean);
+            var diagnosis = '';
+
+            function cleanUrl(raw) {
+                if (!raw) return '';
+                try {
+                    var resolved = new URL(raw, location.href).href;
+                    return resolved.split('?')[0].split('#')[0].replace(/\/+$/, '');
+                } catch (e) {
+                    return '';
                 }
-            });
-            return JSON.stringify({ listTitle: listTitle, urls: urls });
+            }
+
+            function extractPostId(url) {
+                if (!url) return '';
+                try {
+                    var p = new URL(url).pathname.replace(/\/+$/, '');
+                    var m = p.match(/(?:^|[-/])([0-9a-f]{10,16})$/i);
+                    return m ? m[1].toLowerCase() : '';
+                } catch (e) {
+                    return '';
+                }
+            }
+
+            function storyKey(url) {
+                var id = extractPostId(url);
+                return id ? ('medium:' + id) : url.toLowerCase();
+            }
+
+            function addItem(rawUrl, rawTitle, rawAuthor) {
+                var u = cleanUrl(rawUrl);
+                if (!u || u.indexOf('http') !== 0) return;
+                var title = (rawTitle || '').replace(/\s+/g, ' ').trim();
+                var author = (rawAuthor || '').replace(/\s+/g, ' ').trim();
+                if (title.length > 180) title = title.substring(0, 180).trim();
+                var k = storyKey(u);
+                if (seen[k]) {
+                    var existing = seen[k];
+                    if (existing.url.indexOf('/p/') !== -1 && u.indexOf('/p/') === -1) {
+                        existing.url = u;
+                    }
+                    if (!existing.title && title) existing.title = title;
+                    if (!existing.author && author) existing.author = author;
+                    return;
+                }
+                var obj = { url: u, title: title, author: author };
+                seen[k] = obj;
+                items.push(obj);
+            }
+
+            // Strategy A: Medium's embedded Apollo GraphQL cache
+            try {
+                var state = window.__APOLLO_STATE__;
+                if (state && typeof state === 'object') {
+                    function resolveRef(val) {
+                        if (val && typeof val === 'object' && typeof val.__ref === 'string') {
+                            return state[val.__ref] || null;
+                        }
+                        return val;
+                    }
+
+                    function readPost(rawPost) {
+                        var post = resolveRef(rawPost);
+                        if (!post || typeof post !== 'object') return false;
+                        if (post.__typename && post.__typename !== 'Post') return false;
+                        if (post.inResponseToPostResult) return false;
+                        var pUrl = post.mediumUrl || (post.id ? ('https://medium.com/p/' + post.id) : '');
+                        if (!pUrl) return false;
+                        var pTitle = post.title || '';
+                        var creator = resolveRef(post.creator);
+                        var pAuthor = (creator && typeof creator.name === 'string') ? creator.name : '';
+                        addItem(pUrl, pTitle, pAuthor);
+                        return true;
+                    }
+
+                    var pathMatch = (location.pathname || '').match(/\/list\/(?:.*-)?([0-9a-f]{8,16})\/?$/i);
+                    var targetListId = pathMatch ? pathMatch[1].toLowerCase() : '';
+                    var catalogKeys = Object.keys(state).filter(function(k) {
+                        return k.indexOf('Catalog:') === 0;
+                    });
+                    var selectedCatalog = null;
+                    if (targetListId) {
+                        for (var c = 0; c < catalogKeys.length; c++) {
+                            var ck = catalogKeys[c];
+                            if (ck.toLowerCase() === ('catalog:' + targetListId)) {
+                                selectedCatalog = state[ck];
+                                break;
+                            }
+                        }
+                    }
+                    if (!selectedCatalog && catalogKeys.length > 0) {
+                        selectedCatalog = state[catalogKeys[0]];
+                    }
+
+                    if (selectedCatalog) {
+                        if (!listTitle && typeof selectedCatalog.name === 'string') {
+                            listTitle = selectedCatalog.name.trim();
+                        }
+                        if (String(selectedCatalog.visibility || '').toUpperCase() === 'PRIVATE') {
+                            diagnosis = 'PRIVATE_LIST';
+                        }
+                        Object.keys(selectedCatalog).forEach(function(field) {
+                            if (field.indexOf('itemsConnection') !== 0) return;
+                            var conn = resolveRef(selectedCatalog[field]);
+                            if (!conn || typeof conn !== 'object') return;
+                            var listArr = conn.items || conn.edges || [];
+                            if (!Array.isArray(listArr)) return;
+                            listArr.forEach(function(entry) {
+                                var node = resolveRef(entry);
+                                if (!node || typeof node !== 'object') return;
+                                if (node.node) node = resolveRef(node.node);
+                                if (node.entity) {
+                                    readPost(node.entity);
+                                } else if (node.post) {
+                                    readPost(node.post);
+                                } else {
+                                    readPost(node);
+                                }
+                            });
+                        });
+                    }
+
+                    // Scan CatalogItem:* entities
+                    Object.keys(state).forEach(function(k) {
+                        if (k.indexOf('CatalogItem:') !== 0) return;
+                        var ci = state[k];
+                        if (!ci || typeof ci !== 'object') return;
+                        if (ci.entity) readPost(ci.entity);
+                        else if (ci.post) readPost(ci.post);
+                    });
+
+                    // Fallback on /list/ pages: inspect all Post:* nodes in Apollo cache
+                    if (items.length === 0 && (location.pathname || '').indexOf('/list/') !== -1) {
+                        Object.keys(state).forEach(function(k) {
+                            if (k.indexOf('Post:') !== 0) return;
+                            var p = state[k];
+                            if (p && p.id && p.title && !p.inResponseToPostResult) {
+                                readPost(p);
+                            }
+                        });
+                    }
+                }
+            } catch (e) {}
+
+            // Strategy B: Comprehensive DOM card & link scan (supports [data-href], role="link", h2 a, /p/id, custom domains)
+            try {
+                var badPathRe = /\/(?:list|lists|m\/signin|m\/connect|plans|membership|about|jobs|policy|help|search|tag|topic|me|new-story|followers|following|responses)(?:\/|$)/i;
+                var cutoffHeading = null;
+                var headings = document.querySelectorAll('h1, h2, h3, h4');
+                for (var hi = 0; hi < headings.length; hi++) {
+                    var ht = (headings[hi].textContent || '').replace(/\s+/g, ' ').trim();
+                    if (/^(Recommended from Medium|More from )/i.test(ht)) {
+                        cutoffHeading = headings[hi];
+                        break;
+                    }
+                }
+
+                var candidates = document.querySelectorAll('a[href], [data-href], [role="link"][data-href]');
+                candidates.forEach(function(el) {
+                    if (el.closest('nav, footer, aside, [role="navigation"], [role="banner"]')) return;
+                    if (cutoffHeading && (cutoffHeading.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+                        return;
+                    }
+                    var raw = el.getAttribute('data-href') || el.getAttribute('href') || el.href || '';
+                    var u = cleanUrl(raw);
+                    if (!u || u.indexOf('http') !== 0) return;
+                    if (u === cleanUrl(location.href)) return;
+
+                    var parsedUrl;
+                    try {
+                        parsedUrl = new URL(u);
+                    } catch (e) {
+                        return;
+                    }
+                    var path = parsedUrl.pathname.replace(/\/+$/, '');
+                    if (!path || path === '/') return;
+                    if (badPathRe.test(path)) return;
+
+                    var segs = path.split('/').filter(Boolean);
+                    // Reject bare profile roots like /@username
+                    if (segs.length === 1 && segs[0].indexOf('@') === 0) return;
+
+                    var hasHexId = /(?:^|[-/])[0-9a-f]{10,16}$/i.test(path);
+                    var hasHeading = !!(
+                        el.querySelector('h1, h2, h3, h4') ||
+                        el.closest('h1, h2, h3, h4')
+                    );
+                    if (!hasHexId && !(hasHeading && segs.length >= 2)) return;
+
+                    var titleEl = el.querySelector('h1, h2, h3, h4') || el.closest('h1, h2, h3, h4');
+                    if (!titleEl) {
+                        var card = el.closest('article, [role="link"]');
+                        if (card) titleEl = card.querySelector('h1, h2, h3, h4');
+                    }
+                    var title = titleEl ? (titleEl.textContent || '') : (hasHeading ? (el.textContent || '') : '');
+                    title = title.replace(/\s+/g, ' ').trim();
+                    if (/^(read more|sign in|get started|follow|save|clap|share)$/i.test(title)) {
+                        title = '';
+                    }
+                    addItem(u, title, '');
+                });
+            } catch (e) {}
+
+            // Diagnosis when no items were found
+            if (items.length === 0) {
+                var bodyText = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ');
+                var docTitle = (document.title || '').trim();
+                if (/page not found|out of nothing, something|\b404\b/i.test(docTitle + ' ' + bodyText.slice(0, 600))) {
+                    diagnosis = 'PRIVATE_OR_NOT_FOUND';
+                } else if (/verify you are human|just a moment|attention required/i.test(docTitle + ' ' + bodyText.slice(0, 500))) {
+                    diagnosis = 'CHALLENGE_BLOCKED';
+                } else if (location.pathname.indexOf('/m/signin') !== -1 || /sign in to medium|create an account to view/i.test(bodyText.slice(0, 600))) {
+                    diagnosis = 'SIGNIN_REQUIRED';
+                } else if (/\b0 stories\b|nothing here yet|no stories/i.test(bodyText.slice(0, 800))) {
+                    diagnosis = 'EMPTY_LIST';
+                }
+            }
+
+            return JSON.stringify({ listTitle: listTitle, items: items, diagnosis: diagnosis });
         })();
     """.trimIndent()
 }

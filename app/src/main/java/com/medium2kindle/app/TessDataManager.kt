@@ -33,20 +33,23 @@ object TessDataManager {
     suspend fun ensureLanguages(
         context: Context,
         langsSpec: String,
-        onStatus: suspend (String) -> Unit
+        onProgress: suspend (ConversionProgress) -> Unit
     ): File = withContext(Dispatchers.IO) {
         val rootDir = getTesseractRootDir(context)
         val tessDir = getTessdataDir(context)
         val langs = parseLangs(langsSpec)
-
-        for (lang in langs) {
+        val missingLangs = langs.filter { lang ->
             val target = File(tessDir, "$lang.traineddata")
-            if (target.exists() && target.length() > 100_000L) continue
+            !(target.exists() && target.length() > 100_000L)
+        }
 
+        missingLangs.forEachIndexed { idx, lang ->
+            val target = File(tessDir, "$lang.traineddata")
             val downloadUrl = MODEL_URLS[lang]
                 ?: throw IOException("Unsupported OCR language: $lang")
 
-            onStatus("Downloading offline $lang OCR model (one-time setup)...")
+            val basePct = 4 + ((idx.toFloat() / missingLangs.size.coerceAtLeast(1)) * 8f).toInt()
+            onProgress(ConversionProgress("Downloading offline $lang OCR model (one-time setup)...", basePct))
             val tmp = File(tessDir, "$lang.traineddata.tmp")
             if (tmp.exists()) tmp.delete()
 
@@ -59,9 +62,31 @@ object TessDataManager {
                 if (conn.responseCode !in 200..299) {
                     throw IOException("Failed to download $lang OCR model (HTTP ${conn.responseCode}).")
                 }
+                val contentLength = conn.contentLengthLong
                 conn.inputStream.use { input ->
                     FileOutputStream(tmp).use { output ->
-                        input.copyTo(output)
+                        val buffer = ByteArray(16 * 1024)
+                        var copied = 0L
+                        var lastReportPct = -1
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            copied += read
+                            if (contentLength > 0L) {
+                                val filePct = ((copied * 100L) / contentLength).toInt().coerceIn(0, 100)
+                                val scaledPct = 4 + (((idx + filePct / 100f) / missingLangs.size.coerceAtLeast(1)) * 8f).toInt()
+                                if (filePct - lastReportPct >= 10 || filePct == 100) {
+                                    lastReportPct = filePct
+                                    onProgress(
+                                        ConversionProgress(
+                                            "Downloading offline $lang OCR model ($filePct%)...",
+                                            scaledPct.coerceIn(4, 12)
+                                        )
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
                 if (tmp.length() < 100_000L) {

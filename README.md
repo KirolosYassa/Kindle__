@@ -2,6 +2,8 @@
 
 Android app (`com.medium2kindle.app`) that converts Medium articles, watched Medium Lists, general web articles, and local books/PDFs (with Arabic & English OCR and RTL EPUB support) into Kindle-ready `.epub` books.
 
+> **For AI coding agents & contributors:** See [`AGENTS.md`](AGENTS.md) for architecture, persistence schemas, build/CI details, and critical engineering invariants.
+
 ## Implemented Features
 * **Share-Sheet & Direct URL Conversion:** Share any article or Medium List from your browser or Medium app directly to **Medium2Kindle**, or paste a URL on the home screen.
 * **Universal Web & Medium Extraction (`MediumExtractor.kt`):**
@@ -10,10 +12,14 @@ Android app (`com.medium2kindle.app`) that converts Medium articles, watched Med
   * Computes word count and estimated reading time (`X min read • N words`) via `ArticleTextUtils` and detects Arabic/RTL content.
 * **Local Book & PDF Importer with Dual Arabic/English OCR (`PdfBookProcessor.kt`, `LocalDocumentParser.kt`, `BookConversionWorker.kt`):**
   * Import or share `.pdf`, `.docx`, `.txt`, `.md`, `.html`, or `.epub` files directly on your phone (no desktop required).
-  * **Smart PDF Pipeline:** Extracts embedded text directly when available (`pdfbox-android`), renders page 1 into the Kindle cover thumbnail, and runs OCR automatically on scanned PDFs in a foreground `WorkManager` job with live progress notifications:
-    * **Option 1 — 100% Offline On-Device OCR (`TessDataManager.kt`):** Uses `Tesseract4Android` (`ara+eng`, `ara`, or `eng`) downloading compact `tessdata_fast` models once to app storage.
+  * **Smart PDF Pipeline:** Extracts embedded text directly when available (`pdfbox-android`), renders page 1 into the Kindle cover thumbnail, and runs OCR automatically on scanned PDFs in a foreground `WorkManager` job with determinate progress notifications:
+    * **Option 1 — 100% Offline On-Device OCR (`TessDataManager.kt`):** Uses `Tesseract4Android` (`ara+eng`, `ara`, or `eng`) downloading compact `tessdata_fast` models once to app storage with live download progress.
     * **Option 2 — Optional Gemini Vision OCR (`GeminiVisionOcr.kt`, `OcrSettings.kt`):** Uses a user-provided Gemini API key (stored locked/masked in Settings; \$0 Free Tier at `aistudio.google.com`) for verbatim multi-page transcription with automatic fallback to offline Tesseract.
   * **Raw PDF Option:** Email any `.pdf` straight to your `@kindle.com` address in 1 tap.
+* **Live Task Tracker & Download History (`TaskTrackerStore.kt`, `TasksActivity.kt`, `TaskCardRenderer.kt`):**
+  * Browser-style conversion & download history tracking every **PDF**, **local book**, **web article**, **queued retry**, and **collection sync** individually.
+  * Each active or pending item displays its own Material progress bar, percentage/page counter (e.g., `42% (14/33)`), current stage label, and contextual **Cancel**, **Retry**, **Share**, **Save**, and **Remove** controls.
+  * Accessible inline on the home screen and via the dedicated **Tasks & Download History** screen (top toolbar icon or sidebar drawer) with **All / Active / Done / Failed** filters.
 * **Arabic & RTL EPUB Packaging (`EpubBuilder.kt`):**
   * Auto-detects Arabic/RTL content and sets `xml:lang="ar"`, `dir="rtl"`, right-aligned CSS, and `<spine page-progression-direction="rtl">` so Kindle flips pages right-to-left.
   * Downloads article images (converting WebP/PNG/JPEG into Kindle-compatible JPEGs) and embeds them offline in `OEBPS/images/`.
@@ -32,7 +38,9 @@ Android app (`com.medium2kindle.app`) that converts Medium articles, watched Med
 * **Protected Account & OCR Settings (`AccountSettingsActivity.kt`):**
   * Saved Kindle/Gmail credentials and Gemini Vision API key stay **locked and masked** by default (requiring unlock to edit and confirmation before resetting), alongside in-app Medium login (`CookieManager`).
 * **Watched Collections Background Sync (`WatchedCollectionsActivity.kt`, `CollectionSyncWorker.kt`, `CollectionStore.kt`):**
-  * Monitor Medium `/list/` URLs on a **4h / 8h / 12h** schedule.
+  * Monitor Medium `/list/` URLs on a **4h / 8h / 12h** schedule using a foreground `WorkManager` job (`FOREGROUND_SERVICE_DATA_SYNC`) and immediate sync upon adding a collection.
+  * Extracts stories from Medium's embedded `window.__APOLLO_STATE__` GraphQL cache **plus** comprehensive DOM card scanning (`a[href]`, `[data-href]`, `[role="link"]`, `h2 a`, `/p/<id>`, custom domains) using a `1080×1920` offscreen `WebView` with progressive scroll + hydration polling.
+  * Persists discovered articles per collection, matches stories by canonical Medium post ID (preventing duplicate/missed sends), queues overflow beyond 15 articles per sync into `ArticleQueueStore`, displays each article's **Sent / Queued / Failed / Pending** status right inside **Watched Collections** with 1-tap **Send / Re-send** and **Re-sync All**, and surfaces clear Private/404/sign-in diagnostics.
 * **Material 3 Light & Dark UI:** Dedicated Light (`values/colors.xml`) and Dark (`values-night/colors.xml`) high-contrast palettes.
 * **Automated Cloud Builds & Updates:** GitHub Actions (`.github/workflows/build-apk.yml`) signs every build with `app/debug.keystore` and publishes versioned APKs to GitHub Releases for 1-tap updates via **Obtainium**.
 
@@ -47,8 +55,11 @@ Medium2Kindle/
 │       ├── AndroidManifest.xml
 │       ├── java/com/medium2kindle/app/
 │       │   ├── MainActivity.kt
+│       │   ├── TasksActivity.kt
 │       │   ├── AccountSettingsActivity.kt
 │       │   ├── WatchedCollectionsActivity.kt
+│       │   ├── TaskCardRenderer.kt
+│       │   ├── TaskTrackerStore.kt
 │       │   ├── MediumExtractor.kt
 │       │   ├── EpubBuilder.kt
 │       │   ├── EpubExporter.kt
@@ -69,9 +80,11 @@ Medium2Kindle/
 │       └── res/
 │           ├── drawable/
 │           ├── layout/
+│           ├── menu/
 │           ├── mipmap-anydpi/ & mipmap-anydpi-v26/
 │           ├── values/ & values-night/
 │           └── xml/
+├── AGENTS.md
 ├── README.md
 └── ROADMAP.md
 ```

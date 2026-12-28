@@ -11,6 +11,8 @@ import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -18,6 +20,13 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.text.Normalizer
 import java.util.UUID
+
+data class ConversionProgress(
+    val message: String,
+    val percent: Int = -1,
+    val currentStep: Int = 0,
+    val totalSteps: Int = 0
+)
 
 object PdfBookProcessor {
 
@@ -33,12 +42,13 @@ object PdfBookProcessor {
         sourceLabel: String,
         mode: String,
         ocrSettings: OcrSettings,
-        onProgress: suspend (String) -> Unit
+        onProgress: suspend (ConversionProgress) -> Unit
     ): ExtractedArticle = withContext(Dispatchers.IO) {
         if (!pdfFile.exists()) {
             throw IOException("PDF file could not be opened.")
         }
 
+        onProgress(ConversionProgress("Rendering cover preview...", 3))
         val coverFile = renderFirstPageCover(context, pdfFile)
         val coverUri = coverFile?.let { "file://${it.absolutePath}" } ?: ""
 
@@ -47,7 +57,7 @@ object PdfBookProcessor {
             MODE_VISION_OCR -> MODE_VISION_OCR
             MODE_TEXT_ONLY -> MODE_TEXT_ONLY
             else -> {
-                onProgress("Inspecting PDF text layer...")
+                onProgress(ConversionProgress("Inspecting PDF text layer...", 5))
                 if (hasUsableEmbeddedText(context, pdfFile)) {
                     MODE_TEXT_ONLY
                 } else if (ocrSettings.useVisionOcr()) {
@@ -65,7 +75,12 @@ object PdfBookProcessor {
                     runGeminiVisionOcr(pdfFile, ocrSettings, onProgress)
                 } catch (e: VisionOcrException) {
                     if (mode == MODE_AUTO && e.isRateLimitOrNetwork) {
-                        onProgress("Vision OCR unavailable (${e.message}); falling back to offline Tesseract OCR...")
+                        onProgress(
+                            ConversionProgress(
+                                "Vision OCR unavailable (${e.message}); falling back to offline Tesseract OCR...",
+                                10
+                            )
+                        )
                         runOfflineTesseractOcr(context, pdfFile, ocrSettings.tesseractLangs, onProgress)
                     } else {
                         throw e
@@ -121,16 +136,25 @@ object PdfBookProcessor {
     private suspend fun extractEmbeddedText(
         context: Context,
         pdfFile: File,
-        onProgress: suspend (String) -> Unit
+        onProgress: suspend (ConversionProgress) -> Unit
     ): String {
         PDFBoxResourceLoader.init(context.applicationContext)
         val sb = StringBuilder()
         PDDocument.load(pdfFile).use { doc ->
             val totalPages = doc.numberOfPages
             val stripper = PDFTextStripper()
+            val reportInterval = (totalPages / 25).coerceAtLeast(1)
             for (page in 1..totalPages) {
-                if (page == 1 || page % 10 == 0 || page == totalPages) {
-                    onProgress("Extracting PDF text (page $page/$totalPages)...")
+                currentCoroutineContext().ensureActive()
+                if (page == 1 || page % reportInterval == 0 || page == totalPages) {
+                    onProgress(
+                        ConversionProgress(
+                            message = "Extracting PDF text (page $page/$totalPages)...",
+                            percent = scalePageProgress(page, totalPages),
+                            currentStep = page,
+                            totalSteps = totalPages
+                        )
+                    )
                 }
                 stripper.startPage = page
                 stripper.endPage = page
@@ -149,7 +173,7 @@ object PdfBookProcessor {
         context: Context,
         pdfFile: File,
         langsSpec: String,
-        onProgress: suspend (String) -> Unit
+        onProgress: suspend (ConversionProgress) -> Unit
     ): String {
         val dataRoot = TessDataManager.ensureLanguages(context, langsSpec, onProgress)
         val tess = TessBaseAPI()
@@ -164,7 +188,16 @@ object PdfBookProcessor {
                 PdfRenderer(pfd).use { renderer ->
                     val pageCount = renderer.pageCount
                     for (i in 0 until pageCount) {
-                        onProgress("Offline OCR ($langsSpec): page ${i + 1}/$pageCount...")
+                        currentCoroutineContext().ensureActive()
+                        val pageNum = i + 1
+                        onProgress(
+                            ConversionProgress(
+                                message = "Offline OCR ($langsSpec): page $pageNum/$pageCount...",
+                                percent = scalePageProgress(pageNum, pageCount),
+                                currentStep = pageNum,
+                                totalSteps = pageCount
+                            )
+                        )
                         val bmp = renderPageBitmap(renderer, i, maxDim = 1800) ?: continue
                         try {
                             tess.setImage(bmp)
@@ -187,7 +220,7 @@ object PdfBookProcessor {
     private suspend fun runGeminiVisionOcr(
         pdfFile: File,
         ocrSettings: OcrSettings,
-        onProgress: suspend (String) -> Unit
+        onProgress: suspend (ConversionProgress) -> Unit
     ): String {
         if (!ocrSettings.isVisionConfigured()) {
             throw VisionOcrException("Gemini API key is not configured.")
@@ -200,8 +233,16 @@ object PdfBookProcessor {
                 val pageCount = renderer.pageCount
                 var idx = 0
                 while (idx < pageCount) {
+                    currentCoroutineContext().ensureActive()
                     val endIdx = minOf(idx + batchSize, pageCount)
-                    onProgress("Gemini Vision OCR: pages ${idx + 1}–$endIdx / $pageCount...")
+                    onProgress(
+                        ConversionProgress(
+                            message = "Gemini Vision OCR: pages ${idx + 1}–$endIdx / $pageCount...",
+                            percent = scalePageProgress(endIdx, pageCount),
+                            currentStep = endIdx,
+                            totalSteps = pageCount
+                        )
+                    )
 
                     val jpegs = mutableListOf<ByteArray>()
                     for (p in idx until endIdx) {
@@ -230,6 +271,12 @@ object PdfBookProcessor {
             }
         }
         return sb.toString()
+    }
+
+    private fun scalePageProgress(done: Int, total: Int): Int {
+        if (total <= 0) return 15
+        val ratio = (done.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+        return (12 + (ratio * 68f).toInt()).coerceIn(12, 80)
     }
 
     private fun renderFirstPageCover(context: Context, pdfFile: File): File? {

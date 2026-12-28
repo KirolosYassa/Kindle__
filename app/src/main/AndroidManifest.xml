@@ -73,5 +73,9 @@
             android:name=".WatchedCollectionsActivity"
             android:exported="false" />
 
+        <activity
+            android:name=".TasksActivity"
+            android:exported="false" />
+
     </application>
 </manifest>

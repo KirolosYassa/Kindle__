@@ -63,7 +63,11 @@ object ArticleQueueStore {
     }
 
     @Synchronized
-    fun enqueue(context: Context, item: QueuedArticle): Boolean {
+    fun enqueue(context: Context, item: QueuedArticle): Boolean =
+        enqueueAndGet(context, item).first
+
+    @Synchronized
+    fun enqueueAndGet(context: Context, item: QueuedArticle): Pair<Boolean, QueuedArticle> {
         val cleanUrl = CollectionStore.normalizeArticleUrl(item.url)
         val list = getQueue(context).toMutableList()
         val existingIdx = list.indexOfFirst {
@@ -72,7 +76,7 @@ object ArticleQueueStore {
         if (existingIdx != -1) {
             val existing = list[existingIdx]
             if (existing.status == STATUS_FAILED || item.cachedEpubPath.isNotBlank()) {
-                list[existingIdx] = existing.copy(
+                val updated = existing.copy(
                     titleHint = item.titleHint.ifBlank { existing.titleHint },
                     cachedEpubPath = item.cachedEpubPath.ifBlank { existing.cachedEpubPath },
                     cachedAuthor = item.cachedAuthor.ifBlank { existing.cachedAuthor },
@@ -83,14 +87,16 @@ object ArticleQueueStore {
                     lastError = "",
                     retryCount = 0
                 )
+                list[existingIdx] = updated
                 saveQueue(context, list)
-                return true
+                return true to updated
             }
-            return false
+            return false to existing
         }
-        list.add(item.copy(url = item.url.trim(), status = STATUS_PENDING))
+        val inserted = item.copy(url = item.url.trim(), status = STATUS_PENDING)
+        list.add(inserted)
         saveQueue(context, list)
-        return true
+        return true to inserted
     }
 
     @Synchronized

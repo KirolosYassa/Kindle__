@@ -23,16 +23,19 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.core.view.GravityCompat
 import androidx.drawerlayout.widget.DrawerLayout
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
-import androidx.work.WorkInfo
-import androidx.work.WorkManager
+import androidx.lifecycle.repeatOnLifecycle
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.textfield.TextInputEditText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -49,6 +52,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var sidebarFormattingSummary: TextView
     private lateinit var sidebarOcrSummary: TextView
     private lateinit var sidebarCollectionsSummary: TextView
+    private lateinit var sidebarTasksSummary: TextView
     private lateinit var statusText: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var urlInput: TextInputEditText
@@ -56,9 +60,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var latestActionsRow: View
     private lateinit var latestShareButton: MaterialButton
     private lateinit var latestSaveButton: MaterialButton
-    private lateinit var queueCard: View
-    private lateinit var queueHeaderText: TextView
-    private lateinit var queueContainer: LinearLayout
+    private lateinit var tasksCard: View
+    private lateinit var tasksHeaderText: TextView
+    private lateinit var tasksIdleSummaryText: TextView
+    private lateinit var runQueueButton: MaterialButton
+    private lateinit var viewAllTasksButton: MaterialButton
+    private lateinit var tasksContainer: LinearLayout
     private lateinit var clearHistoryButton: MaterialButton
     private lateinit var historyEmptyText: TextView
     private lateinit var historyContainer: LinearLayout
@@ -66,7 +73,39 @@ class MainActivity : AppCompatActivity() {
     private var latestEpubFile: File? = null
     private var latestArticleTitle: String = ""
     private var pendingSafExportFile: File? = null
-    private var observingBookResult: Boolean = false
+    private val trackedRunningTaskIds = mutableSetOf<String>()
+    private val webViewExtractMutex = Mutex()
+
+    private val taskCallbacks by lazy {
+        TaskCardCallbacks(
+            onCancel = { task ->
+                TaskTrackerStore.cancelTask(this, task.id)
+                Toast.makeText(this, "Cancelled \"${task.title}\".", Toast.LENGTH_SHORT).show()
+            },
+            onRetry = { task ->
+                val ok = TaskTrackerStore.retryTask(this, task.id)
+                if (ok) {
+                    Toast.makeText(this, "Retrying \"${task.title}\"...", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Original source is no longer available to retry.", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onRemove = { task ->
+                TaskTrackerStore.removeTask(this, task.id)
+            },
+            onShare = { task ->
+                val file = File(task.outputEpubPath)
+                if (file.exists()) {
+                    KindleSender.shareEpubChooser(this, file, task.title)
+                } else {
+                    Toast.makeText(this, "EPUB file not found.", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onSave = { task ->
+                exportEpubToDownloads(File(task.outputEpubPath), task.title)
+            }
+        )
+    }
 
     private val prefs by lazy { getSharedPreferences("m2k_prefs", MODE_PRIVATE) }
 
@@ -107,6 +146,7 @@ class MainActivity : AppCompatActivity() {
         sidebarFormattingSummary = findViewById(R.id.sidebarFormattingSummary)
         sidebarOcrSummary = findViewById(R.id.sidebarOcrSummary)
         sidebarCollectionsSummary = findViewById(R.id.sidebarCollectionsSummary)
+        sidebarTasksSummary = findViewById(R.id.sidebarTasksSummary)
         statusText = findViewById(R.id.statusText)
         progressBar = findViewById(R.id.progressBar)
         urlInput = findViewById(R.id.urlInput)
@@ -114,15 +154,26 @@ class MainActivity : AppCompatActivity() {
         latestActionsRow = findViewById(R.id.latestActionsRow)
         latestShareButton = findViewById(R.id.latestShareButton)
         latestSaveButton = findViewById(R.id.latestSaveButton)
-        queueCard = findViewById(R.id.queueCard)
-        queueHeaderText = findViewById(R.id.queueHeaderText)
-        queueContainer = findViewById(R.id.queueContainer)
+        tasksCard = findViewById(R.id.tasksCard)
+        tasksHeaderText = findViewById(R.id.tasksHeaderText)
+        tasksIdleSummaryText = findViewById(R.id.tasksIdleSummaryText)
+        runQueueButton = findViewById(R.id.runQueueButton)
+        viewAllTasksButton = findViewById(R.id.viewAllTasksButton)
+        tasksContainer = findViewById(R.id.tasksContainer)
         clearHistoryButton = findViewById(R.id.clearHistoryButton)
         historyEmptyText = findViewById(R.id.historyEmptyText)
         historyContainer = findViewById(R.id.historyContainer)
 
         toolbar.setNavigationOnClickListener {
             drawerLayout.openDrawer(GravityCompat.START)
+        }
+        toolbar.setOnMenuItemClickListener { item ->
+            if (item.itemId == R.id.action_tasks) {
+                startActivity(Intent(this, TasksActivity::class.java))
+                true
+            } else {
+                false
+            }
         }
 
         findViewById<View>(R.id.accountSettingsRow).setOnClickListener {
@@ -149,6 +200,11 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.watchedCollectionsRow).setOnClickListener {
             drawerLayout.closeDrawer(GravityCompat.START)
             startActivity(Intent(this, WatchedCollectionsActivity::class.java))
+        }
+
+        findViewById<View>(R.id.tasksHistoryRow).setOnClickListener {
+            drawerLayout.closeDrawer(GravityCompat.START)
+            startActivity(Intent(this, TasksActivity::class.java))
         }
 
         findViewById<MaterialButton>(R.id.convertButton).setOnClickListener {
@@ -186,23 +242,17 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        findViewById<MaterialButton>(R.id.runQueueButton).setOnClickListener {
+        runQueueButton.setOnClickListener {
             ArticleQueueStore.resetAllFailedToPending(this)
+            ArticleQueueStore.getQueue(this).forEach {
+                TaskTrackerStore.ensureTaskForQueueItem(this, it)
+            }
             SyncScheduler.scheduleQueueProcessing(this)
-            renderQueue()
             Toast.makeText(this, "Processing queue in background...", Toast.LENGTH_SHORT).show()
         }
 
-        findViewById<MaterialButton>(R.id.clearQueueButton).setOnClickListener {
-            MaterialAlertDialogBuilder(this)
-                .setTitle("Clear Article Queue?")
-                .setMessage("Remove all pending and failed articles from the queue?")
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Clear") { _, _ ->
-                    ArticleQueueStore.clear(this)
-                    renderQueue()
-                }
-                .show()
+        viewAllTasksButton.setOnClickListener {
+            startActivity(Intent(this, TasksActivity::class.java))
         }
 
         latestShareButton.setOnClickListener {
@@ -235,55 +285,18 @@ class MainActivity : AppCompatActivity() {
                 .show()
         }
 
-        WorkManager.getInstance(this)
-            .getWorkInfosForUniqueWorkLiveData(SyncScheduler.QUEUE_WORK_NAME)
-            .observe(this) {
-                renderQueue()
-                renderHistory()
-            }
-
-        WorkManager.getInstance(this)
-            .getWorkInfosForUniqueWorkLiveData(SyncScheduler.BOOK_WORK_NAME)
-            .observe(this) { infos ->
-                val info = infos?.firstOrNull() ?: return@observe
-                when (info.state) {
-                    WorkInfo.State.RUNNING, WorkInfo.State.ENQUEUED -> {
-                        observingBookResult = true
-                        progressBar.visibility = View.VISIBLE
-                        val msg = info.progress.getString(BookConversionWorker.KEY_STATUS)
-                        if (!msg.isNullOrBlank()) {
-                            statusText.text = msg
-                        }
-                    }
-                    WorkInfo.State.SUCCEEDED -> {
-                        if (!observingBookResult) return@observe
-                        observingBookResult = false
-                        progressBar.visibility = View.GONE
-                        val msg = info.outputData.getString(BookConversionWorker.KEY_STATUS)
-                        if (!msg.isNullOrBlank()) statusText.text = msg
-                        val outPath = info.outputData.getString(BookConversionWorker.KEY_EPUB_PATH)
-                        val outTitle = info.outputData.getString(BookConversionWorker.KEY_TITLE).orEmpty()
-                        if (!outPath.isNullOrBlank() && File(outPath).exists()) {
-                            latestEpubFile = File(outPath)
-                            latestArticleTitle = outTitle.ifBlank { File(outPath).nameWithoutExtension }
-                            latestActionsRow.visibility = View.VISIBLE
-                        }
-                        renderQueue()
-                        renderHistory()
-                    }
-                    WorkInfo.State.FAILED -> {
-                        if (!observingBookResult) return@observe
-                        observingBookResult = false
-                        progressBar.visibility = View.GONE
-                        val msg = info.outputData.getString(BookConversionWorker.KEY_STATUS)
-                        if (!msg.isNullOrBlank()) statusText.text = msg
-                    }
-                    else -> Unit
+        lifecycleScope.launch {
+            TaskTrackerStore.reconcileWithWorkManager(this@MainActivity)
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                TaskTrackerStore.observeTasks(this@MainActivity).collect { tasks ->
+                    renderTasksSection(tasks)
+                    updateSidebarTasksSummary(tasks)
+                    syncStatusWithTasks(tasks)
                 }
             }
+        }
 
         updateModeUi()
-        renderQueue()
         renderHistory()
         SyncScheduler.reschedule(this)
         SyncScheduler.scheduleQueueProcessing(this)
@@ -293,7 +306,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateModeUi()
-        renderQueue()
+        TaskTrackerStore.refresh(this)
         renderHistory()
     }
 
@@ -414,10 +427,9 @@ class MainActivity : AppCompatActivity() {
         ext: String,
         pdfMode: String
     ) {
-        observingBookResult = true
         progressBar.visibility = View.VISIBLE
         latestActionsRow.visibility = View.GONE
-        statusText.text = "Starting conversion for \"$displayName\" in background..."
+        statusText.text = "Queued \"$displayName\" for conversion in background..."
         SyncScheduler.enqueueBookConversion(
             context = this,
             filePath = copiedFile.absolutePath,
@@ -479,10 +491,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun enqueueArticleUrl(url: String) {
-        val added = ArticleQueueStore.enqueue(this, QueuedArticle(url = url))
+        val (added, queued) = ArticleQueueStore.enqueueAndGet(this, QueuedArticle(url = url))
+        TaskTrackerStore.ensureTaskForQueueItem(this, queued)
         SyncScheduler.scheduleQueueProcessing(this)
         urlInput.setText("")
-        renderQueue()
         statusText.text = if (added) {
             if (isNetworkAvailable()) {
                 "Added to Article Queue. Processing individually in the background..."
@@ -496,24 +508,70 @@ class MainActivity : AppCompatActivity() {
 
     private fun processArticleUrl(url: String) {
         if (!isNetworkAvailable()) {
-            ArticleQueueStore.enqueue(this, QueuedArticle(url = url))
+            val (_, queued) = ArticleQueueStore.enqueueAndGet(this, QueuedArticle(url = url))
+            TaskTrackerStore.ensureTaskForQueueItem(this, queued)
             SyncScheduler.scheduleQueueProcessing(this)
-            renderQueue()
             statusText.text = "You appear offline. Added to Offline Retry Queue — will convert and send automatically once back online."
             return
         }
 
+        val initialStage = if (webViewExtractMutex.isLocked) {
+            "Waiting for active extraction..."
+        } else {
+            "Fetching full article & metadata..."
+        }
+        val task = TaskTrackerStore.createTask(
+            this,
+            ConversionTask(
+                kind = TaskTrackerStore.KIND_ARTICLE,
+                title = url,
+                subtitle = "Web Article",
+                sourceLabel = url,
+                status = if (webViewExtractMutex.isLocked) {
+                    TaskTrackerStore.STATUS_PENDING
+                } else {
+                    TaskTrackerStore.STATUS_RUNNING
+                },
+                stage = initialStage,
+                progress = if (webViewExtractMutex.isLocked) 0 else 15,
+                currentStep = if (webViewExtractMutex.isLocked) 0 else 1,
+                totalSteps = 4
+            )
+        )
+
         progressBar.visibility = View.VISIBLE
         latestActionsRow.visibility = View.GONE
-        statusText.text = "Fetching full article & metadata..."
+        statusText.text = initialStage
 
-        lifecycleScope.launch {
+        val job = lifecycleScope.launch {
             var builtArticle: ExtractedArticle? = null
             var builtEpub: File? = null
             try {
-                val article = MediumExtractor.extract(webView, url)
+                val article = webViewExtractMutex.withLock {
+                    TaskTrackerStore.updateProgress(
+                        this@MainActivity,
+                        task.id,
+                        stage = "Fetching full article & metadata...",
+                        progress = 20,
+                        currentStep = 1,
+                        totalSteps = 4
+                    )
+                    statusText.text = "Fetching full article & metadata..."
+                    MediumExtractor.extract(webView, url)
+                }
                 builtArticle = article
                 val stats = article.formattedReadingStats()
+                val subtitle = "${article.author} • $stats"
+                TaskTrackerStore.updateProgress(
+                    this@MainActivity,
+                    task.id,
+                    stage = "Building EPUB...",
+                    progress = 55,
+                    currentStep = 2,
+                    totalSteps = 4,
+                    title = article.title,
+                    subtitle = subtitle
+                )
                 statusText.text = "Building EPUB: \"${article.title}\" ($stats)..."
                 val epubFile = EpubBuilder.build(this@MainActivity, article)
                 builtEpub = epubFile
@@ -525,6 +583,15 @@ class MainActivity : AppCompatActivity() {
                 val config = currentConfig()
                 val autoEmail = config.isConfigured() && prefs.getBoolean("autoEmailEnabled", true)
                 if (autoEmail) {
+                    TaskTrackerStore.updateProgress(
+                        this@MainActivity,
+                        task.id,
+                        stage = "Emailing EPUB to ${config.kindleEmail}...",
+                        progress = 80,
+                        currentStep = 3,
+                        totalSteps = 4,
+                        outputEpubPath = epubFile.absolutePath
+                    )
                     statusText.text = "Emailing EPUB to ${config.kindleEmail}..."
                     KindleSender.sendViaSmtp(epubFile, article, config)
                     CollectionStore.markUrlSent(this@MainActivity, url)
@@ -541,6 +608,14 @@ class MainActivity : AppCompatActivity() {
                             epubPath = epubFile.absolutePath
                         )
                     )
+                    TaskTrackerStore.markCompleted(
+                        this@MainActivity,
+                        task.id,
+                        stage = "Sent to ${config.kindleEmail}",
+                        outputEpubPath = epubFile.absolutePath,
+                        title = article.title,
+                        subtitle = subtitle
+                    )
                     statusText.text = "Sent \"${article.title}\" ($stats) to your Kindle!"
                 } else {
                     HistoryStore.record(
@@ -556,13 +631,25 @@ class MainActivity : AppCompatActivity() {
                             epubPath = epubFile.absolutePath
                         )
                     )
+                    TaskTrackerStore.markCompleted(
+                        this@MainActivity,
+                        task.id,
+                        stage = "EPUB ready — opened in Kindle app",
+                        outputEpubPath = epubFile.absolutePath,
+                        title = article.title,
+                        subtitle = subtitle
+                    )
                     statusText.text = "Built \"${article.title}\" ($stats). Opening Kindle app..."
                     KindleSender.shareToKindleApp(this@MainActivity, epubFile, article)
                 }
                 renderHistory()
+            } catch (ce: CancellationException) {
+                TaskTrackerStore.markCancelled(this@MainActivity, task.id, "Cancelled")
+                statusText.text = "Conversion cancelled."
+                throw ce
             } catch (e: Exception) {
                 if (isRetryableError(e)) {
-                    ArticleQueueStore.enqueue(
+                    val (_, queued) = ArticleQueueStore.enqueueAndGet(
                         this@MainActivity,
                         QueuedArticle(
                             url = url,
@@ -573,15 +660,30 @@ class MainActivity : AppCompatActivity() {
                             cachedReadingMins = builtArticle?.effectiveReadingMinutes() ?: 1
                         )
                     )
+                    TaskTrackerStore.linkQueueItem(
+                        this@MainActivity,
+                        task.id,
+                        queueItemId = queued.id,
+                        stage = "Queued for retry (${e.message ?: "offline"})",
+                        progress = if (builtEpub != null) 75 else 0,
+                        outputEpubPath = builtEpub?.absolutePath
+                    )
                     SyncScheduler.scheduleQueueProcessing(this@MainActivity)
-                    renderQueue()
                     statusText.text = "Connection error (${e.message ?: "offline"}). Saved to Offline Retry Queue — will retry automatically when connected."
                 } else {
-                    statusText.text = "Error: ${e.message ?: "Failed to convert article."}"
+                    val err = e.message ?: "Failed to convert article."
+                    TaskTrackerStore.markFailed(this@MainActivity, task.id, err, "Failed: $err")
+                    statusText.text = "Error: $err"
                 }
             } finally {
-                progressBar.visibility = View.GONE
+                TaskTrackerStore.unregisterDirectExecution(task.id)
+                if (TaskTrackerStore.getTasks(this@MainActivity).none { it.status == TaskTrackerStore.STATUS_RUNNING }) {
+                    progressBar.visibility = View.GONE
+                }
             }
+        }
+        TaskTrackerStore.registerDirectExecution(task.id) {
+            job.cancel()
         }
     }
 
@@ -603,7 +705,7 @@ class MainActivity : AppCompatActivity() {
         val autoEmail = config.isConfigured() && prefs.getBoolean("autoEmailEnabled", true)
         if (autoEmail) {
             if (!isNetworkAvailable()) {
-                ArticleQueueStore.enqueue(
+                val (_, queued) = ArticleQueueStore.enqueueAndGet(
                     this,
                     QueuedArticle(
                         url = entry.sourceUrl.ifBlank { "cached://${entry.id}" },
@@ -615,15 +717,30 @@ class MainActivity : AppCompatActivity() {
                         collectionPrefix = entry.collectionPrefix
                     )
                 )
+                TaskTrackerStore.ensureTaskForQueueItem(this, queued)
                 SyncScheduler.scheduleQueueProcessing(this)
-                renderQueue()
                 statusText.text = "Offline — queued \"${entry.title}\" to re-send automatically when connected."
                 return
             }
 
+            val task = TaskTrackerStore.createTask(
+                this,
+                ConversionTask(
+                    kind = TaskTrackerStore.KIND_ARTICLE,
+                    title = entry.title,
+                    subtitle = "${entry.author} • Re-send",
+                    sourceLabel = entry.sourceUrl,
+                    status = TaskTrackerStore.STATUS_RUNNING,
+                    stage = "Emailing EPUB to ${config.kindleEmail}...",
+                    progress = 75,
+                    currentStep = 3,
+                    totalSteps = 4,
+                    outputEpubPath = epubFile.absolutePath
+                )
+            )
             progressBar.visibility = View.VISIBLE
             statusText.text = "Re-sending \"${entry.title}\" to ${config.kindleEmail}..."
-            lifecycleScope.launch {
+            val job = lifecycleScope.launch {
                 try {
                     KindleSender.sendViaSmtp(epubFile, article, config)
                     HistoryStore.updateAfterResend(
@@ -632,14 +749,23 @@ class MainActivity : AppCompatActivity() {
                         HistoryStore.STATUS_SENT_EMAIL,
                         "Re-sent to ${config.kindleEmail}"
                     )
+                    TaskTrackerStore.markCompleted(
+                        this@MainActivity,
+                        task.id,
+                        stage = "Re-sent to ${config.kindleEmail}",
+                        outputEpubPath = epubFile.absolutePath
+                    )
                     latestEpubFile = epubFile
                     latestArticleTitle = entry.title
                     latestActionsRow.visibility = View.VISIBLE
                     statusText.text = "Re-sent \"${entry.title}\" to your Kindle!"
                     renderHistory()
+                } catch (ce: CancellationException) {
+                    TaskTrackerStore.markCancelled(this@MainActivity, task.id, "Cancelled")
+                    throw ce
                 } catch (e: Exception) {
                     if (isRetryableError(e)) {
-                        ArticleQueueStore.enqueue(
+                        val (_, queued) = ArticleQueueStore.enqueueAndGet(
                             this@MainActivity,
                             QueuedArticle(
                                 url = entry.sourceUrl.ifBlank { "cached://${entry.id}" },
@@ -651,15 +777,30 @@ class MainActivity : AppCompatActivity() {
                                 collectionPrefix = entry.collectionPrefix
                             )
                         )
+                        TaskTrackerStore.linkQueueItem(
+                            this@MainActivity,
+                            task.id,
+                            queueItemId = queued.id,
+                            stage = "Queued for retry (${e.message ?: "error"})",
+                            progress = 75,
+                            outputEpubPath = epubFile.absolutePath
+                        )
                         SyncScheduler.scheduleQueueProcessing(this@MainActivity)
-                        renderQueue()
                         statusText.text = "Delivery error — queued \"${entry.title}\" for automatic retry."
                     } else {
-                        statusText.text = "Re-send failed: ${e.message ?: "Error"}"
+                        val err = e.message ?: "Error"
+                        TaskTrackerStore.markFailed(this@MainActivity, task.id, err, "Re-send failed: $err")
+                        statusText.text = "Re-send failed: $err"
                     }
                 } finally {
-                    progressBar.visibility = View.GONE
+                    TaskTrackerStore.unregisterDirectExecution(task.id)
+                    if (TaskTrackerStore.getTasks(this@MainActivity).none { it.status == TaskTrackerStore.STATUS_RUNNING }) {
+                        progressBar.visibility = View.GONE
+                    }
                 }
+            }
+            TaskTrackerStore.registerDirectExecution(task.id) {
+                job.cancel()
             }
         } else {
             HistoryStore.updateAfterResend(
@@ -696,108 +837,107 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderQueue() {
-        queueContainer.removeAllViews()
-        val items = ArticleQueueStore.getQueue(this)
-        if (items.isEmpty()) {
-            queueCard.visibility = View.GONE
+    private fun renderTasksSection(tasks: List<ConversionTask>) {
+        if (tasks.isEmpty()) {
+            tasksCard.visibility = View.GONE
+            tasksContainer.removeAllViews()
             return
         }
-        queueCard.visibility = View.VISIBLE
-        queueHeaderText.text = "ARTICLE QUEUE (${items.size})"
 
-        val density = resources.displayMetrics.density
-        items.forEach { item ->
-            val row = MaterialCardView(this).apply {
-                radius = 12f * density
-                strokeWidth = (1f * density).toInt()
-                strokeColor = ContextCompat.getColor(context, R.color.divider_subtle)
-                setCardBackgroundColor(ContextCompat.getColor(context, R.color.paper_bg))
-                cardElevation = 0f
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    bottomMargin = (8f * density).toInt()
+        tasksCard.visibility = View.VISIBLE
+        val now = System.currentTimeMillis()
+        val recentWindowMs = 10 * 60 * 1000L
+        val activeOrFailed = tasks.filter { it.isActive() || it.status == TaskTrackerStore.STATUS_FAILED }
+        val recentFinished = tasks.filter {
+            it.isFinished() &&
+                it.status != TaskTrackerStore.STATUS_FAILED &&
+                (now - (if (it.completedAtMillis > 0L) it.completedAtMillis else it.updatedAtMillis)) <= recentWindowMs
+        }.take(3)
+        val visibleTasks = activeOrFailed + recentFinished
+
+        val activeCount = tasks.count { it.isActive() }
+        val queueCount = ArticleQueueStore.getQueue(this).size
+        runQueueButton.visibility = if (queueCount > 0) View.VISIBLE else View.GONE
+
+        if (visibleTasks.isEmpty()) {
+            val completedCount = tasks.count { it.status == TaskTrackerStore.STATUS_COMPLETED }
+            tasksHeaderText.text = "DOWNLOAD & TASK HISTORY (${tasks.size})"
+            tasksIdleSummaryText.visibility = View.VISIBLE
+            tasksIdleSummaryText.text = "$completedCount completed conversion(s). Tap History to view all."
+            tasksContainer.visibility = View.GONE
+            tasksContainer.removeAllViews()
+        } else {
+            tasksHeaderText.text = if (activeCount > 0) {
+                "TASKS & CONVERSIONS ($activeCount ACTIVE)"
+            } else {
+                "RECENT CONVERSIONS"
+            }
+            tasksIdleSummaryText.visibility = View.GONE
+            tasksContainer.visibility = View.VISIBLE
+            TaskCardRenderer.render(
+                context = this,
+                container = tasksContainer,
+                tasks = visibleTasks,
+                callbacks = taskCallbacks,
+                useCardElevation = false
+            )
+        }
+    }
+
+    private fun updateSidebarTasksSummary(tasks: List<ConversionTask>) {
+        val running = tasks.count { it.status == TaskTrackerStore.STATUS_RUNNING }
+        val pending = tasks.count { it.status == TaskTrackerStore.STATUS_PENDING }
+        val completed = tasks.count { it.status == TaskTrackerStore.STATUS_COMPLETED }
+        val failed = tasks.count { it.status == TaskTrackerStore.STATUS_FAILED }
+        val parts = mutableListOf<String>()
+        if (running > 0) parts.add("$running working")
+        if (pending > 0) parts.add("$pending pending")
+        if (completed > 0) parts.add("$completed done")
+        if (failed > 0) parts.add("$failed failed")
+        sidebarTasksSummary.text = if (parts.isEmpty()) {
+            "View pending & active conversions"
+        } else {
+            parts.joinToString(" • ")
+        }
+    }
+
+    private fun syncStatusWithTasks(tasks: List<ConversionTask>) {
+        val anyRunning = tasks.any { it.status == TaskTrackerStore.STATUS_RUNNING }
+        progressBar.visibility = if (anyRunning) View.VISIBLE else View.GONE
+
+        val runningBook = tasks.firstOrNull {
+            it.status == TaskTrackerStore.STATUS_RUNNING &&
+                (it.kind == TaskTrackerStore.KIND_PDF || it.kind == TaskTrackerStore.KIND_BOOK)
+        }
+        if (runningBook != null) {
+            val pctPart = if (runningBook.progress > 0) " (${runningBook.progress}%)" else ""
+            statusText.text = "${runningBook.stage}$pctPart"
+        }
+
+        val currentRunning = tasks.filter { it.status == TaskTrackerStore.STATUS_RUNNING }.map { it.id }.toSet()
+        trackedRunningTaskIds.addAll(currentRunning)
+
+        val finishedJustNow = trackedRunningTaskIds.filter { id ->
+            val task = tasks.firstOrNull { it.id == id }
+            task != null && !task.isActive()
+        }
+        if (finishedJustNow.isNotEmpty()) {
+            trackedRunningTaskIds.removeAll(finishedJustNow.toSet())
+            renderHistory()
+
+            val latestDone = tasks.firstOrNull { it.id in finishedJustNow }
+            if (latestDone != null && (latestDone.workId.isNotBlank() || latestDone.queueItemId.isNotBlank())) {
+                statusText.text = if (latestDone.status == TaskTrackerStore.STATUS_FAILED) {
+                    "Error: ${latestDone.errorMessage.ifBlank { latestDone.stage }}"
+                } else {
+                    "${latestDone.title}: ${latestDone.stage}"
+                }
+                if (latestDone.status == TaskTrackerStore.STATUS_COMPLETED && latestDone.hasOutputEpub()) {
+                    latestEpubFile = File(latestDone.outputEpubPath)
+                    latestArticleTitle = latestDone.title
+                    latestActionsRow.visibility = View.VISIBLE
                 }
             }
-
-            val inner = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                val pad = (12f * density).toInt()
-                setPadding(pad, pad, pad, pad)
-            }
-
-            val titleView = TextView(this).apply {
-                text = item.displayTitle()
-                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
-                textSize = 14f
-                setTypeface(null, Typeface.BOLD)
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-            }
-
-            val statusLabel = when (item.status) {
-                ArticleQueueStore.STATUS_PROCESSING -> "Processing..."
-                ArticleQueueStore.STATUS_FAILED -> "Failed (${item.retryCount}/${ArticleQueueStore.MAX_AUTO_RETRIES}): ${item.lastError.ifBlank { "Error" }}"
-                else -> if (item.cachedEpubPath.isNotBlank()) "Pending retry (EPUB cached)" else "Queued for extraction & send"
-            }
-
-            val detailView = TextView(this).apply {
-                text = statusLabel
-                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-                textSize = 12f
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-                setPadding(0, (3f * density).toInt(), 0, (8f * density).toInt())
-            }
-
-            val btnRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-
-            if (item.status == ArticleQueueStore.STATUS_FAILED) {
-                val retryBtn = MaterialButton(
-                    this,
-                    null,
-                    com.google.android.material.R.attr.materialButtonOutlinedStyle
-                ).apply {
-                    text = "Retry"
-                    textSize = 12f
-                    setTextColor(ContextCompat.getColor(context, R.color.brand_green_text))
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        marginEnd = (6f * density).toInt()
-                    }
-                    setOnClickListener {
-                        ArticleQueueStore.resetToPending(this@MainActivity, item.id)
-                        SyncScheduler.scheduleQueueProcessing(this@MainActivity)
-                        renderQueue()
-                    }
-                }
-                btnRow.addView(retryBtn)
-            }
-
-            val removeBtn = MaterialButton(
-                this,
-                null,
-                com.google.android.material.R.attr.materialButtonOutlinedStyle
-            ).apply {
-                text = "Remove"
-                textSize = 12f
-                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                setOnClickListener {
-                    ArticleQueueStore.remove(this@MainActivity, item.id)
-                    renderQueue()
-                }
-            }
-            btnRow.addView(removeBtn)
-
-            inner.addView(titleView)
-            inner.addView(detailView)
-            inner.addView(btnRow)
-            row.addView(inner)
-            queueContainer.addView(row)
         }
     }
 

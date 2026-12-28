@@ -157,6 +157,7 @@ class AccountSettingsActivity : AppCompatActivity() {
         }
 
         findViewById<MaterialButton>(R.id.closeWebViewButton).setOnClickListener {
+            CookieManager.getInstance().flush()
             webViewContainer.visibility = View.GONE
             Toast.makeText(this, "Medium session saved.", Toast.LENGTH_SHORT).show()
         }
@@ -322,6 +323,11 @@ class AccountSettingsActivity : AppCompatActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        CookieManager.getInstance().flush()
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun openMediumLogin() {
         webViewContainer.visibility = View.VISIBLE
@@ -329,7 +335,12 @@ class AccountSettingsActivity : AppCompatActivity() {
         CookieManager.getInstance().setAcceptThirdPartyCookies(loginWebView, true)
         loginWebView.settings.javaScriptEnabled = true
         loginWebView.settings.domStorageEnabled = true
-        loginWebView.webViewClient = WebViewClient()
+        loginWebView.settings.userAgentString = MediumExtractor.USER_AGENT
+        loginWebView.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                CookieManager.getInstance().flush()
+            }
+        }
         loginWebView.loadUrl("https://medium.com/m/signin")
     }
 

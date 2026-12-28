@@ -10,6 +10,9 @@ import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.UUID
 
@@ -23,6 +26,7 @@ class BookConversionWorker(
         const val KEY_DISPLAY_NAME = "display_name"
         const val KEY_FILE_EXT = "file_ext"
         const val KEY_PDF_MODE = "pdf_mode"
+        const val KEY_TASK_ID = "task_id"
 
         const val KEY_STATUS = "progress_status"
         const val KEY_EPUB_PATH = "output_epub_path"
@@ -33,6 +37,8 @@ class BookConversionWorker(
 
         private const val CHANNEL_ID = "book_ocr_channel"
         private const val NOTIFICATION_ID = 4102
+
+        private val conversionMutex = Mutex()
     }
 
     override suspend fun doWork(): Result {
@@ -40,103 +46,217 @@ class BookConversionWorker(
         val displayName = inputData.getString(KEY_DISPLAY_NAME).orEmpty().ifBlank { "Imported Book" }
         val ext = inputData.getString(KEY_FILE_EXT).orEmpty().lowercase()
         val pdfMode = inputData.getString(KEY_PDF_MODE).orEmpty().ifBlank { PdfBookProcessor.MODE_AUTO }
+        val taskId = inputData.getString(KEY_TASK_ID).orEmpty().ifBlank {
+            TaskTrackerStore.createTask(
+                applicationContext,
+                ConversionTask(
+                    kind = if (ext == "pdf") TaskTrackerStore.KIND_PDF else TaskTrackerStore.KIND_BOOK,
+                    title = displayName,
+                    sourceLabel = displayName,
+                    status = TaskTrackerStore.STATUS_PENDING,
+                    stage = "Queued for conversion...",
+                    retryFilePath = filePath,
+                    retryFileExt = ext,
+                    retryPdfMode = pdfMode,
+                    workId = id.toString()
+                )
+            ).id
+        }
 
         val inputFile = File(filePath)
         if (!inputFile.exists()) {
-            return Result.failure(workDataOf(KEY_STATUS to "Import failed: file no longer exists."))
+            val err = "Import failed: file no longer exists."
+            TaskTrackerStore.markFailed(applicationContext, taskId, err)
+            return Result.failure(workDataOf(KEY_STATUS to err))
         }
 
         val cleanTitle = displayName.substringBeforeLast('.').ifBlank { "Imported Book" }
-        ensureChannel()
-        setForegroundSafely("Preparing \"$cleanTitle\"...")
+        if (conversionMutex.isLocked) {
+            TaskTrackerStore.markPendingRetry(
+                applicationContext,
+                taskId,
+                "Waiting in queue for active conversion..."
+            )
+        }
 
-        val prefs = applicationContext.getSharedPreferences("m2k_prefs", Context.MODE_PRIVATE)
-        val config = SmtpConfig(
-            kindleEmail = prefs.getString("kindleEmail", "").orEmpty().trim(),
-            senderEmail = prefs.getString("senderEmail", "").orEmpty().trim(),
-            appPassword = prefs.getString("appPassword", "").orEmpty().trim()
-        )
-        val autoEmail = config.isConfigured() && prefs.getBoolean("autoEmailEnabled", true)
-
-        try {
-            if (ext == "pdf" && (pdfMode == MODE_RAW_PDF || pdfMode == MODE_RAW_PDF_CONVERT)) {
-                if (!autoEmail) {
-                    return Result.failure(
-                        workDataOf(KEY_STATUS to "Enable Auto-Email in Account Settings to email raw PDFs directly.")
-                    )
-                }
-                publishProgress("Emailing PDF \"$cleanTitle\" to ${config.kindleEmail}...")
-                val subject = if (pdfMode == MODE_RAW_PDF_CONVERT) "Convert" else cleanTitle
-                KindleSender.sendFileViaSmtp(
-                    file = inputFile,
-                    subjectText = subject,
-                    bodyText = "Book PDF sent via Medium2Kindle: $cleanTitle",
-                    config = config
-                )
-                val msg = "Sent raw PDF \"$cleanTitle\" to ${config.kindleEmail}!"
-                return Result.success(workDataOf(KEY_STATUS to msg, KEY_TITLE to cleanTitle))
-            }
-
-            val epubFile: File
-            val historyArticle: ExtractedArticle
-
-            if (ext == "epub") {
-                publishProgress("Preparing EPUB \"$cleanTitle\"...")
-                val baseDir = File(applicationContext.filesDir, "epubs").apply { mkdirs() }
-                val folder = File(baseDir, UUID.randomUUID().toString().take(8)).apply { mkdirs() }
-                val safeName = cleanTitle
-                    .replace(Regex("[^\\p{L}\\p{N}._-]+"), "_")
-                    .trim('_')
-                    .take(60)
-                    .ifBlank { "book" }
-                epubFile = File(folder, "$safeName.epub")
-                inputFile.copyTo(epubFile, overwrite = true)
-                historyArticle = ExtractedArticle(
-                    title = cleanTitle,
-                    author = "Imported EPUB",
-                    htmlBody = "",
-                    sourceUrl = "local://$displayName",
-                    wordCount = 0,
-                    readingTimeMinutes = 1
-                )
-            } else {
-                val ocrSettings = OcrSettings.load(applicationContext)
-                val sourceLabel = "local://$displayName"
-                val article = when (ext) {
-                    "pdf" -> PdfBookProcessor.processPdfToArticle(
-                        context = applicationContext,
-                        pdfFile = inputFile,
-                        bookTitle = cleanTitle,
-                        sourceLabel = sourceLabel,
-                        mode = pdfMode,
-                        ocrSettings = ocrSettings,
-                        onProgress = { msg -> publishProgress(msg) }
-                    )
-                    "docx" -> {
-                        publishProgress("Parsing Word document \"$cleanTitle\"...")
-                        LocalDocumentParser.parseDocx(inputFile, cleanTitle, sourceLabel)
-                    }
-                    "html", "htm" -> {
-                        publishProgress("Parsing HTML book \"$cleanTitle\"...")
-                        LocalDocumentParser.parseHtml(inputFile, cleanTitle, sourceLabel)
-                    }
-                    else -> {
-                        publishProgress("Parsing text book \"$cleanTitle\"...")
-                        LocalDocumentParser.parseTextOrMarkdown(inputFile, cleanTitle, sourceLabel)
-                    }
+        return try {
+            conversionMutex.withLock {
+                if (isStopped) {
+                    deleteInputFileQuietly(inputFile)
+                    TaskTrackerStore.markCancelled(applicationContext, taskId, "Cancelled")
+                    return@withLock Result.failure()
                 }
 
-                val stats = article.formattedReadingStats()
-                publishProgress("Building EPUB for \"$cleanTitle\" ($stats)...")
-                epubFile = EpubBuilder.build(applicationContext, article)
-                historyArticle = article
-            }
+            ensureChannel()
+            TaskTrackerStore.markRunning(
+                applicationContext,
+                taskId,
+                "Preparing \"$cleanTitle\"...",
+                progress = 2
+            )
+            setForegroundSafely("Preparing \"$cleanTitle\"...", 2)
 
-            val stats = if (historyArticle.wordCount > 0) " (${historyArticle.formattedReadingStats()})" else ""
-            if (autoEmail) {
-                publishProgress("Emailing EPUB to ${config.kindleEmail}...")
-                try {
-                    KindleSender.sendViaSmtp(epubFile, historyArticle, config)
+            val prefs = applicationContext.getSharedPreferences("m2k_prefs", Context.MODE_PRIVATE)
+            val config = SmtpConfig(
+                kindleEmail = prefs.getString("kindleEmail", "").orEmpty().trim(),
+                senderEmail = prefs.getString("senderEmail", "").orEmpty().trim(),
+                appPassword = prefs.getString("appPassword", "").orEmpty().trim()
+            )
+            val autoEmail = config.isConfigured() && prefs.getBoolean("autoEmailEnabled", true)
+
+            try {
+                if (ext == "pdf" && (pdfMode == MODE_RAW_PDF || pdfMode == MODE_RAW_PDF_CONVERT)) {
+                    if (!autoEmail) {
+                        val err = "Enable Auto-Email in Account Settings to email raw PDFs directly."
+                        TaskTrackerStore.markFailed(applicationContext, taskId, err)
+                        return@withLock Result.failure(workDataOf(KEY_STATUS to err))
+                    }
+                    publishProgress(taskId, "Emailing PDF \"$cleanTitle\" to ${config.kindleEmail}...", 45)
+                    val subject = if (pdfMode == MODE_RAW_PDF_CONVERT) "Convert" else cleanTitle
+                    KindleSender.sendFileViaSmtp(
+                        file = inputFile,
+                        subjectText = subject,
+                        bodyText = "Book PDF sent via Medium2Kindle: $cleanTitle",
+                        config = config
+                    )
+                    deleteInputFileQuietly(inputFile)
+                    val msg = "Sent raw PDF \"$cleanTitle\" to ${config.kindleEmail}!"
+                    TaskTrackerStore.markCompleted(
+                        applicationContext,
+                        taskId,
+                        stage = "Sent raw PDF to ${config.kindleEmail}",
+                        title = cleanTitle
+                    )
+                    return@withLock Result.success(workDataOf(KEY_STATUS to msg, KEY_TITLE to cleanTitle))
+                }
+
+                val epubFile: File
+                val historyArticle: ExtractedArticle
+
+                if (ext == "epub") {
+                    publishProgress(taskId, "Preparing EPUB \"$cleanTitle\"...", 40)
+                    val baseDir = File(applicationContext.filesDir, "epubs").apply { mkdirs() }
+                    val folder = File(baseDir, UUID.randomUUID().toString().take(8)).apply { mkdirs() }
+                    val safeName = cleanTitle
+                        .replace(Regex("[^\\p{L}\\p{N}._-]+"), "_")
+                        .trim('_')
+                        .take(60)
+                        .ifBlank { "book" }
+                    epubFile = File(folder, "$safeName.epub")
+                    inputFile.copyTo(epubFile, overwrite = true)
+                    historyArticle = ExtractedArticle(
+                        title = cleanTitle,
+                        author = "Imported EPUB",
+                        htmlBody = "",
+                        sourceUrl = "local://$displayName",
+                        wordCount = 0,
+                        readingTimeMinutes = 1
+                    )
+                } else {
+                    val ocrSettings = OcrSettings.load(applicationContext)
+                    val sourceLabel = "local://$displayName"
+                    val article = when (ext) {
+                        "pdf" -> PdfBookProcessor.processPdfToArticle(
+                            context = applicationContext,
+                            pdfFile = inputFile,
+                            bookTitle = cleanTitle,
+                            sourceLabel = sourceLabel,
+                            mode = pdfMode,
+                            ocrSettings = ocrSettings,
+                            onProgress = { p ->
+                                publishProgress(taskId, p.message, p.percent, p.currentStep, p.totalSteps)
+                            }
+                        )
+                        "docx" -> {
+                            publishProgress(taskId, "Parsing Word document \"$cleanTitle\"...", 30)
+                            LocalDocumentParser.parseDocx(inputFile, cleanTitle, sourceLabel)
+                        }
+                        "html", "htm" -> {
+                            publishProgress(taskId, "Parsing HTML book \"$cleanTitle\"...", 30)
+                            LocalDocumentParser.parseHtml(inputFile, cleanTitle, sourceLabel)
+                        }
+                        else -> {
+                            publishProgress(taskId, "Parsing text book \"$cleanTitle\"...", 30)
+                            LocalDocumentParser.parseTextOrMarkdown(inputFile, cleanTitle, sourceLabel)
+                        }
+                    }
+
+                    val stats = article.formattedReadingStats()
+                    publishProgress(taskId, "Building EPUB for \"$cleanTitle\" ($stats)...", 84)
+                    epubFile = EpubBuilder.build(applicationContext, article)
+                    historyArticle = article
+                }
+
+                val stats = if (historyArticle.wordCount > 0) " (${historyArticle.formattedReadingStats()})" else ""
+                val subtitle = buildCompletedSubtitle(ext, historyArticle)
+
+                if (autoEmail) {
+                    publishProgress(taskId, "Emailing EPUB to ${config.kindleEmail}...", 92)
+                    try {
+                        KindleSender.sendViaSmtp(epubFile, historyArticle, config)
+                        deleteInputFileQuietly(inputFile)
+                        HistoryStore.record(
+                            applicationContext,
+                            HistoryEntry(
+                                title = historyArticle.title,
+                                author = historyArticle.author,
+                                sourceUrl = historyArticle.sourceUrl,
+                                wordCount = historyArticle.wordCount,
+                                readingTimeMinutes = historyArticle.readingTimeMinutes,
+                                status = HistoryStore.STATUS_SENT_EMAIL,
+                                statusDetail = "Sent to ${config.kindleEmail}",
+                                epubPath = epubFile.absolutePath
+                            )
+                        )
+                        val doneMsg = "Sent \"${historyArticle.title}\"$stats to ${config.kindleEmail}!"
+                        TaskTrackerStore.markCompleted(
+                            applicationContext,
+                            taskId,
+                            stage = "Sent to ${config.kindleEmail}",
+                            outputEpubPath = epubFile.absolutePath,
+                            title = historyArticle.title,
+                            subtitle = subtitle
+                        )
+                        return@withLock Result.success(
+                            workDataOf(
+                                KEY_STATUS to doneMsg,
+                                KEY_EPUB_PATH to epubFile.absolutePath,
+                                KEY_TITLE to historyArticle.title
+                            )
+                        )
+                    } catch (smtpErr: Exception) {
+                        deleteInputFileQuietly(inputFile)
+                        val (_, queued) = ArticleQueueStore.enqueueAndGet(
+                            applicationContext,
+                            QueuedArticle(
+                                url = "local://${UUID.randomUUID()}",
+                                titleHint = historyArticle.title,
+                                cachedEpubPath = epubFile.absolutePath,
+                                cachedAuthor = historyArticle.author,
+                                cachedWordCount = historyArticle.wordCount,
+                                cachedReadingMins = historyArticle.readingTimeMinutes
+                            )
+                        )
+                        TaskTrackerStore.linkQueueItem(
+                            applicationContext,
+                            taskId,
+                            queueItemId = queued.id,
+                            stage = "EPUB built — queued for email retry (${smtpErr.message ?: "offline"})",
+                            progress = 90,
+                            outputEpubPath = epubFile.absolutePath
+                        )
+                        SyncScheduler.scheduleQueueProcessing(applicationContext)
+                        val queuedMsg = "Built \"${historyArticle.title}\"$stats. Email deferred (${smtpErr.message}) — added to Retry Queue."
+                        return@withLock Result.success(
+                            workDataOf(
+                                KEY_STATUS to queuedMsg,
+                                KEY_EPUB_PATH to epubFile.absolutePath,
+                                KEY_TITLE to historyArticle.title
+                            )
+                        )
+                    }
+                } else {
+                    deleteInputFileQuietly(inputFile)
                     HistoryStore.record(
                         applicationContext,
                         HistoryEntry(
@@ -145,97 +265,107 @@ class BookConversionWorker(
                             sourceUrl = historyArticle.sourceUrl,
                             wordCount = historyArticle.wordCount,
                             readingTimeMinutes = historyArticle.readingTimeMinutes,
-                            status = HistoryStore.STATUS_SENT_EMAIL,
-                            statusDetail = "Sent to ${config.kindleEmail}",
+                            status = HistoryStore.STATUS_READY_LOCAL,
+                            statusDetail = "Ready — tap Re-send, Share, or Save",
                             epubPath = epubFile.absolutePath
                         )
                     )
-                    val doneMsg = "Sent \"${historyArticle.title}\"$stats to ${config.kindleEmail}!"
-                    return Result.success(
-                        workDataOf(
-                            KEY_STATUS to doneMsg,
-                            KEY_EPUB_PATH to epubFile.absolutePath,
-                            KEY_TITLE to historyArticle.title
-                        )
-                    )
-                } catch (smtpErr: Exception) {
-                    ArticleQueueStore.enqueue(
+                    val readyMsg = "EPUB ready: \"${historyArticle.title}\"$stats. Tap Open / Share or Save to Downloads."
+                    TaskTrackerStore.markCompleted(
                         applicationContext,
-                        QueuedArticle(
-                            url = "local://${UUID.randomUUID()}",
-                            titleHint = historyArticle.title,
-                            cachedEpubPath = epubFile.absolutePath,
-                            cachedAuthor = historyArticle.author,
-                            cachedWordCount = historyArticle.wordCount,
-                            cachedReadingMins = historyArticle.readingTimeMinutes
-                        )
+                        taskId,
+                        stage = "EPUB ready — tap Share or Save",
+                        outputEpubPath = epubFile.absolutePath,
+                        title = historyArticle.title,
+                        subtitle = subtitle
                     )
-                    SyncScheduler.scheduleQueueProcessing(applicationContext)
-                    val queuedMsg = "Built \"${historyArticle.title}\"$stats. Email deferred (${smtpErr.message}) — added to Retry Queue."
-                    return Result.success(
+                    return@withLock Result.success(
                         workDataOf(
-                            KEY_STATUS to queuedMsg,
+                            KEY_STATUS to readyMsg,
                             KEY_EPUB_PATH to epubFile.absolutePath,
                             KEY_TITLE to historyArticle.title
                         )
                     )
                 }
-            } else {
-                HistoryStore.record(
+            } catch (ce: CancellationException) {
+                deleteInputFileQuietly(inputFile)
+                TaskTrackerStore.markCancelled(applicationContext, taskId, "Cancelled")
+                throw ce
+            } catch (e: Exception) {
+                val err = e.message ?: "Failed"
+                TaskTrackerStore.markFailed(
                     applicationContext,
-                    HistoryEntry(
-                        title = historyArticle.title,
-                        author = historyArticle.author,
-                        sourceUrl = historyArticle.sourceUrl,
-                        wordCount = historyArticle.wordCount,
-                        readingTimeMinutes = historyArticle.readingTimeMinutes,
-                        status = HistoryStore.STATUS_READY_LOCAL,
-                        statusDetail = "Ready — tap Re-send, Share, or Save",
-                        epubPath = epubFile.absolutePath
-                    )
+                    taskId,
+                    error = err,
+                    stage = "Failed: $err"
                 )
-                val readyMsg = "EPUB ready: \"${historyArticle.title}\"$stats. Tap Open / Share or Save to Downloads."
-                return Result.success(
-                    workDataOf(
-                        KEY_STATUS to readyMsg,
-                        KEY_EPUB_PATH to epubFile.absolutePath,
-                        KEY_TITLE to historyArticle.title
-                    )
+                return@withLock Result.failure(
+                    workDataOf(KEY_STATUS to "Book conversion error: $err")
                 )
             }
-        } catch (e: Exception) {
-            return Result.failure(
-                workDataOf(KEY_STATUS to "Book conversion error: ${e.message ?: "Failed"}")
-            )
-        } finally {
-            try {
-                if (inputFile.exists()) inputFile.delete()
-            } catch (_: Exception) {
-            }
+        }
+        } catch (ce: CancellationException) {
+            deleteInputFileQuietly(inputFile)
+            TaskTrackerStore.markCancelled(applicationContext, taskId, "Cancelled")
+            throw ce
         }
     }
 
-    private suspend fun publishProgress(message: String) {
-        setProgress(workDataOf(KEY_STATUS to message))
-        setForegroundSafely(message)
+    private fun buildCompletedSubtitle(ext: String, article: ExtractedArticle): String? {
+        if (article.wordCount <= 0) return null
+        val prefix = if (ext == "pdf") "PDF" else ext.uppercase()
+        return "$prefix • ${article.formattedReadingStats()}"
     }
 
-    private suspend fun setForegroundSafely(message: String) {
+    private fun deleteInputFileQuietly(file: File) {
         try {
-            setForeground(createForegroundInfo(message))
+            if (file.exists()) file.delete()
         } catch (_: Exception) {
         }
     }
 
-    private fun createForegroundInfo(message: String): ForegroundInfo {
-        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+    private suspend fun publishProgress(
+        taskId: String,
+        message: String,
+        percent: Int = -1,
+        currentStep: Int = -1,
+        totalSteps: Int = -1
+    ) {
+        setProgress(workDataOf(KEY_STATUS to message))
+        setForegroundSafely(message, percent)
+        TaskTrackerStore.updateProgress(
+            applicationContext,
+            id = taskId,
+            stage = message,
+            progress = percent,
+            currentStep = currentStep,
+            totalSteps = totalSteps
+        )
+    }
+
+    private suspend fun setForegroundSafely(message: String, percent: Int = -1) {
+        try {
+            setForeground(createForegroundInfo(message, percent))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun createForegroundInfo(message: String, percent: Int): ForegroundInfo {
+        val builder = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_book)
             .setContentTitle("Medium2Kindle Book Converter")
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .build()
+
+        if (percent in 0..100) {
+            builder.setProgress(100, percent, false)
+        } else {
+            builder.setProgress(100, 0, true)
+        }
+
+        val notification = builder.build()
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ForegroundInfo(

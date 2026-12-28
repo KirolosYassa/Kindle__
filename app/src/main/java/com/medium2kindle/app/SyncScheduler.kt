@@ -77,21 +77,62 @@ object SyncScheduler {
         filePath: String,
         displayName: String,
         ext: String,
-        pdfMode: String
-    ) {
+        pdfMode: String,
+        existingTaskId: String = ""
+    ): String {
+        val taskId = existingTaskId.ifBlank {
+            val ocr = OcrSettings.load(context)
+            val kind = if (ext.equals("pdf", ignoreCase = true)) {
+                TaskTrackerStore.KIND_PDF
+            } else {
+                TaskTrackerStore.KIND_BOOK
+            }
+            val subtitle = buildBookTaskSubtitle(ext, pdfMode, ocr)
+            TaskTrackerStore.createTask(
+                context,
+                ConversionTask(
+                    kind = kind,
+                    title = displayName.ifBlank { "Imported Book" },
+                    subtitle = subtitle,
+                    sourceLabel = displayName,
+                    status = TaskTrackerStore.STATUS_PENDING,
+                    stage = "Queued for conversion...",
+                    progress = 0,
+                    retryFilePath = filePath,
+                    retryFileExt = ext,
+                    retryPdfMode = pdfMode
+                )
+            ).id
+        }
+
         val data = androidx.work.workDataOf(
             BookConversionWorker.KEY_FILE_PATH to filePath,
             BookConversionWorker.KEY_DISPLAY_NAME to displayName,
             BookConversionWorker.KEY_FILE_EXT to ext,
-            BookConversionWorker.KEY_PDF_MODE to pdfMode
+            BookConversionWorker.KEY_PDF_MODE to pdfMode,
+            BookConversionWorker.KEY_TASK_ID to taskId
         )
         val request = OneTimeWorkRequestBuilder<BookConversionWorker>()
+            .addTag(BOOK_WORK_NAME)
             .setInputData(data)
             .build()
-        WorkManager.getInstance(context).enqueueUniqueWork(
-            BOOK_WORK_NAME,
-            ExistingWorkPolicy.APPEND_OR_REPLACE,
-            request
-        )
+        val workId = request.id.toString()
+        TaskTrackerStore.attachWorkId(context, taskId, workId)
+        WorkManager.getInstance(context).enqueue(request)
+        return workId
+    }
+
+    private fun buildBookTaskSubtitle(ext: String, pdfMode: String, ocr: OcrSettings): String {
+        if (!ext.equals("pdf", ignoreCase = true)) {
+            return "${ext.uppercase()} • Local Book"
+        }
+        return when (pdfMode) {
+            PdfBookProcessor.MODE_OFFLINE_OCR -> "PDF • Offline OCR (${ocr.langDisplayName()})"
+            PdfBookProcessor.MODE_VISION_OCR -> "PDF • Gemini Vision OCR"
+            PdfBookProcessor.MODE_TEXT_ONLY -> "PDF • Text Extract"
+            BookConversionWorker.MODE_RAW_PDF -> "Raw PDF • Direct Email"
+            BookConversionWorker.MODE_RAW_PDF_CONVERT -> "Raw PDF • Kindle Convert"
+            else -> "PDF • Auto (Text / OCR)"
+        }
     }
 }

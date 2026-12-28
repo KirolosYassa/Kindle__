@@ -17,6 +17,7 @@
             android:layout_width="match_parent"
             android:layout_height="?attr/actionBarSize"
             android:background="@color/brand_ink"
+            app:menu="@menu/main_toolbar_menu"
             app:navigationIcon="@drawable/ic_menu"
             app:title="Medium2Kindle"
             app:titleTextColor="#FFFFFF" />
@@ -234,9 +235,9 @@
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
-                <!-- Article Queue Card (shown when articles are queued or awaiting retry) -->
+                <!-- Background Tasks & Conversion Progress Card -->
                 <com.google.android.material.card.MaterialCardView
-                    android:id="@+id/queueCard"
+                    android:id="@+id/tasksCard"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginBottom="16dp"
@@ -258,14 +259,14 @@
                             android:layout_height="wrap_content"
                             android:gravity="center_vertical"
                             android:orientation="horizontal"
-                            android:layout_marginBottom="10dp">
+                            android:layout_marginBottom="8dp">
 
                             <TextView
-                                android:id="@+id/queueHeaderText"
+                                android:id="@+id/tasksHeaderText"
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
                                 android:layout_weight="1"
-                                android:text="ARTICLE QUEUE"
+                                android:text="TASKS &amp; CONVERSIONS"
                                 android:textColor="@color/text_secondary"
                                 android:textSize="12sp"
                                 android:textStyle="bold"
@@ -277,27 +278,37 @@
                                 android:layout_width="wrap_content"
                                 android:layout_height="36dp"
                                 android:minWidth="0dp"
-                                android:paddingStart="10dp"
-                                android:paddingEnd="10dp"
-                                android:text="Run Now"
+                                android:paddingStart="8dp"
+                                android:paddingEnd="8dp"
+                                android:text="Run Queue"
                                 android:textColor="@color/brand_green_text"
-                                android:textSize="12sp" />
+                                android:textSize="12sp"
+                                android:visibility="gone" />
 
                             <com.google.android.material.button.MaterialButton
-                                android:id="@+id/clearQueueButton"
+                                android:id="@+id/viewAllTasksButton"
                                 style="@style/Widget.Material3.Button.TextButton"
                                 android:layout_width="wrap_content"
                                 android:layout_height="36dp"
                                 android:minWidth="0dp"
-                                android:paddingStart="10dp"
-                                android:paddingEnd="10dp"
-                                android:text="Clear"
-                                android:textColor="@color/text_secondary"
+                                android:paddingStart="8dp"
+                                android:paddingEnd="8dp"
+                                android:text="History"
+                                android:textColor="@color/brand_green_text"
                                 android:textSize="12sp" />
                         </LinearLayout>
 
+                        <TextView
+                            android:id="@+id/tasksIdleSummaryText"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="All conversions finished. Tap History to view details."
+                            android:textColor="@color/text_secondary"
+                            android:textSize="13sp"
+                            android:visibility="gone" />
+
                         <LinearLayout
-                            android:id="@+id/queueContainer"
+                            android:id="@+id/tasksContainer"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:orientation="vertical" />
@@ -532,6 +543,7 @@
                 android:id="@+id/watchedCollectionsRow"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:layout_marginBottom="12dp"
                 android:clickable="true"
                 android:focusable="true"
                 app:cardBackgroundColor="@color/paper_bg"
@@ -560,6 +572,43 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
                         android:text="Auto-sync Medium lists every 4h"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="13sp" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
+            <com.google.android.material.card.MaterialCardView
+                android:id="@+id/tasksHistoryRow"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:clickable="true"
+                android:focusable="true"
+                app:cardBackgroundColor="@color/paper_bg"
+                app:cardCornerRadius="14dp"
+                app:cardElevation="0dp"
+                app:strokeColor="@color/divider_subtle"
+                app:strokeWidth="1dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="16dp">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Tasks &amp; Download History"
+                        android:textColor="@color/text_primary"
+                        android:textSize="16sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/sidebarTasksSummary"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:text="View pending &amp; active conversions"
                         android:textColor="@color/text_secondary"
                         android:textSize="13sp" />
                 </LinearLayout>
